@@ -1,0 +1,93 @@
+rules_version = '2';
+
+// TindaLens AI web inventory — each store sees only its own data.
+// Roles: owner (everything), manager (everything except users and store name),
+// staff (view, add products, stock in / out / count; cannot change prices or delete).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function memberDoc(storeId) {
+      return get(/databases/$(database)/documents/stores/$(storeId)/members/$(request.auth.uid));
+    }
+    function isMember(storeId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/stores/$(storeId)/members/$(request.auth.uid))
+        && memberDoc(storeId).data.active == true;
+    }
+    function role(storeId) { return memberDoc(storeId).data.role; }
+    function isOwner(storeId) { return isMember(storeId) && role(storeId) == 'owner'; }
+    function isManager(storeId) { return isMember(storeId) && role(storeId) in ['owner', 'manager']; }
+    function onlyChanges(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // Which store a sign-in belongs to.
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && (
+        (request.auth.uid == uid && request.resource.data.storeId == uid)   // owner creating the store
+        || isOwner(request.resource.data.storeId));                         // owner adding a user
+      allow update, delete: if false;
+    }
+
+    match /stores/{storeId} {
+      allow create: if signedIn() && storeId == request.auth.uid && request.resource.data.ownerUid == request.auth.uid;
+      allow read: if isMember(storeId);
+      allow update: if isOwner(storeId) && onlyChanges(['name']);
+      allow delete: if false;
+
+      match /members/{uid} {
+        allow read: if isMember(storeId);
+        allow create: if signedIn() && (
+          (uid == request.auth.uid && storeId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/stores/$(storeId)).data.ownerUid == request.auth.uid
+            && request.resource.data.role == 'owner')
+          || (isOwner(storeId) && request.resource.data.role in ['manager', 'staff']));
+        allow update: if isOwner(storeId) && uid != request.auth.uid && request.resource.data.role in ['manager', 'staff'];
+        allow delete: if false;
+      }
+
+      match /products/{id} {
+        allow read: if isMember(storeId);
+        allow create: if isMember(storeId) && request.resource.data.stock is int && request.resource.data.stock >= 0;
+        allow update: if isMember(storeId) && request.resource.data.stock is int && request.resource.data.stock >= 0
+          && (isManager(storeId) || onlyChanges(['stock', 'costCents', 'updatedAt']));
+        allow delete: if false;
+      }
+
+      match /movements/{id} {
+        allow read: if isMember(storeId);
+        allow create: if isMember(storeId)
+          && request.resource.data.type in ['opening', 'purchase', 'sale', 'damaged', 'expired', 'used', 'adjust_in', 'adjust_out']
+          && request.resource.data.qty is int
+          && request.resource.data.byUid == request.auth.uid;
+        allow update, delete: if false;
+      }
+
+      match /purchases/{id} {
+        allow read: if isMember(storeId);
+        allow create: if isMember(storeId) && request.resource.data.byUid == request.auth.uid;
+        allow update, delete: if false;
+      }
+
+      match /lots/{id} {
+        allow read: if isMember(storeId);
+        allow create: if isMember(storeId);
+        allow update: if isMember(storeId) && onlyChanges(['remaining']) && request.resource.data.remaining >= 0;
+        allow delete: if false;
+      }
+
+      match /categories/{id} {
+        allow read: if isMember(storeId);
+        allow create: if isManager(storeId) || (isOwner(storeId));
+        allow update: if isManager(storeId);
+        allow delete: if false;
+      }
+
+      match /suppliers/{id} {
+        allow read: if isMember(storeId);
+        allow create, update: if isManager(storeId);
+        allow delete: if false;
+      }
+    }
+  }
+}

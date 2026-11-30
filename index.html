@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TindaLens AI — Inventory</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230e8c8c'/%3E%3Ctext x='16' y='21' font-size='13' font-family='Arial' font-weight='700' fill='white' text-anchor='middle'%3ETL%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="boot" class="boot">Loading TindaLens…</div>
+
+  <!-- Sign in / create store -->
+  <section id="auth" class="auth hidden">
+    <div class="auth-card">
+      <div class="brand"><span class="logo">TL</span><div><b>TindaLens AI</b><small>Store inventory</small></div></div>
+      <div class="seg" id="authTabs">
+        <button type="button" data-a="signin" class="active">Sign in</button>
+        <button type="button" data-a="create">Create a store</button>
+      </div>
+      <form id="signinForm">
+        <label>Email<input id="siEmail" type="email" autocomplete="username" required></label>
+        <label>Password<input id="siPassword" type="password" autocomplete="current-password" required></label>
+        <button class="btn primary wide" type="submit">Sign in</button>
+        <button class="link" type="button" id="forgotBtn">Forgot password?</button>
+      </form>
+      <form id="createForm" class="hidden">
+        <label>Store name<input id="crStore" required maxlength="60" placeholder="e.g. Villamor Mini Mart"></label>
+        <label>Your full name<input id="crName" required maxlength="60"></label>
+        <label>Email<input id="crEmail" type="email" autocomplete="username" required></label>
+        <label>Password <span class="muted">(at least 6 characters)</span><input id="crPassword" type="password" autocomplete="new-password" required minlength="6"></label>
+        <button class="btn primary wide" type="submit">Create store</button>
+        <p class="muted small">You become the Owner. You can add managers and staff later in Users.</p>
+      </form>
+      <p id="authError" class="error hidden"></p>
+    </div>
+  </section>
+
+  <!-- App -->
+  <div id="app" class="layout hidden">
+    <aside class="side">
+      <div class="brand"><span class="logo">TL</span><div><b id="storeName">My store</b><small id="whoami"></small></div></div>
+      <nav id="nav"></nav>
+      <button class="btn ghost wide" id="logoutBtn">Sign out</button>
+    </aside>
+    <main>
+      <header class="bar">
+        <button class="menu" id="menuBtn" aria-label="Menu">☰</button>
+        <h1 id="pageTitle">Dashboard</h1>
+        <div id="pageActions" class="actions"></div>
+      </header>
+      <div id="view"></div>
+    </main>
+  </div>
+
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <button class="close" id="modalClose" aria-label="Close">×</button>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
