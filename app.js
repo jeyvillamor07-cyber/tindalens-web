@@ -85,7 +85,8 @@ async function busy(btn, fn) {
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Saving…';
-  try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; btn.textContent = label; }
+  notes.selfUntil = Date.now() + 60000;
+  try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; btn.textContent = label; notes.selfUntil = Date.now() + 8000; }
 }
 
 const active = () => data.products.filter((p) => p.active !== false);
@@ -187,10 +188,13 @@ async function start(user) {
     $('storeName').textContent = ctx.storeName;
     $('whoami').textContent = `${ctx.name} · ${ROLE_LABELS[ctx.role] || ctx.role}`;
     stopListening?.();
+    resetNotes();
     stopListening = listen((key, rows) => {
       data[key] = rows;
       if (key === 'products') rows.sort((a, b) => String(a.name).localeCompare(String(b.name)));
       if (key === 'movements') rows.sort((a, b) => (toDate(b.at) ?? 0) - (toDate(a.at) ?? 0));
+      if (key === 'movements') watchMovements(rows);
+      if (key === 'products') watchProducts(rows);
       refresh();
     }, fail);
     route();
@@ -296,6 +300,103 @@ function refresh() {
   }, 120);
 }
 
+// =========================================================== notifications
+// New stock changes from other devices or users (for example the phone scanner)
+// pop up in the corner and are kept in the bell list. Own saves in this tab are skipped.
+const notes = { ready: false, seen: new Set(), prev: null, list: [], unread: 0, selfUntil: 0 };
+const NOTE_ICON = {
+  in: '<path d="M12 5v14M5 12h14"/>', out: '<path d="M5 12h14"/>',
+  out_alert: '<circle cx="12" cy="12" r="9"/><path d="M8 8l8 8M16 8l-8 8"/>', low_alert: '<path d="M12 3l10 18H2L12 3zM12 10v5M12 18h.01"/>',
+  many: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+};
+const noteKey = () => `tl_notes_${ctx.storeId}`;
+function resetNotes() {
+  Object.assign(notes, { ready: false, seen: new Set(), prev: null, list: [], unread: 0 });
+  try { const s = JSON.parse(localStorage.getItem(noteKey()) || 'null'); if (s) Object.assign(notes, { list: s.list || [], unread: s.unread || 0 }); } catch { /* storage off */ }
+  drawBell();
+}
+function saveNotes() { try { localStorage.setItem(noteKey(), JSON.stringify({ list: notes.list.slice(0, 40), unread: notes.unread })); } catch { /* storage off */ } }
+
+function watchMovements(rows) {
+  if (!notes.ready) { rows.forEach((m) => notes.seen.add(m.id)); notes.ready = true; return; }
+  const fresh = rows.filter((m) => !notes.seen.has(m.id));
+  fresh.forEach((m) => notes.seen.add(m.id));
+  const others = fresh.filter((m) => !(m.byUid === ctx.uid && Date.now() < notes.selfUntil));
+  if (!others.length) return;
+  if (others.length > 4) {
+    const who = [...new Set(others.map((m) => m.by || 'Someone'))].join(', ');
+    pushNote({ kind: 'many', title: `${others.length} stock changes`, text: `by ${who}` });
+    return;
+  }
+  for (const m of others.slice().reverse()) {
+    const q = Math.abs(m.qty || 0);
+    const title = m.qty > 0 ? `+${q} ${m.productName}` : `${m.type === 'sale' ? 'Sold' : MOVEMENT_LABELS[m.type] || 'Out'} ${q} × ${m.productName}`;
+    pushNote({ kind: m.qty > 0 ? 'in' : 'out', title, text: `${MOVEMENT_LABELS[m.type] || m.type} · by ${m.by || 'someone'} · ${m.after ?? '?'} left`, productId: m.productId });
+  }
+}
+
+function watchProducts(rows) {
+  const now = Object.fromEntries(rows.filter((p) => p.active !== false).map((p) => [p.id, stockState(p)]));
+  if (notes.prev) {
+    for (const p of rows) {
+      const before = notes.prev[p.id], after = now[p.id];
+      if (!before || before === after) continue;
+      if (after === 'out') pushNote({ kind: 'out_alert', title: `${p.name} is out of stock`, text: 'Customers cannot buy it until you restock.', productId: p.id });
+      else if (after === 'low' && before === 'ok') pushNote({ kind: 'low_alert', title: `${p.name} is running low`, text: `${p.stock} left · minimum ${p.minStock}`, productId: p.id });
+    }
+  }
+  notes.prev = now;
+}
+
+function pushNote(n) {
+  const note = { id: uid(), at: Date.now(), ...n };
+  notes.list.unshift(note); notes.list = notes.list.slice(0, 40);
+  notes.unread++;
+  saveNotes(); drawBell(); popNote(note);
+}
+
+function noteHtml(n, pop = false) {
+  const cls = n.kind.replace('_alert', '') + (n.kind.endsWith('alert') ? ' alert' : '');
+  return `<span class="n-ico ${cls}"><svg viewBox="0 0 24 24" aria-hidden="true">${NOTE_ICON[n.kind] || NOTE_ICON.many}</svg></span>
+    <span class="n-txt"><b>${esc(n.title)}</b><span>${esc(n.text || '')}</span></span>${pop ? '<button class="n-x" aria-label="Dismiss">×</button>' : `<span class="n-time">${ago(n.at)}</span>`}`;
+}
+
+function popNote(n) {
+  const box = $('notes');
+  while (box.children.length >= 3) box.lastElementChild.remove();
+  const el = document.createElement('div');
+  el.className = 'note'; el.innerHTML = noteHtml(n, true);
+  el.onclick = (e) => { if (!e.target.closest('.n-x') && n.productId && productById(n.productId)) productDetail(n.productId); el.remove(); };
+  box.prepend(el);
+  setTimeout(() => { el.classList.add('leave'); setTimeout(() => el.remove(), 300); }, 7000);
+}
+
+function drawBell() {
+  const c = $('bellCount');
+  c.textContent = notes.unread > 9 ? '9+' : String(notes.unread);
+  c.classList.toggle('hidden', !notes.unread);
+  document.title = (notes.unread ? `(${notes.unread}) ` : '') + 'TindaLens AI — Inventory';
+  const panel = $('bellPanel');
+  if (panel.classList.contains('hidden')) return;
+  panel.innerHTML = `<div class="bp-head"><b>Notifications</b>${notes.list.length ? '<button class="link" id="bpClear">Clear all</button>' : ''}</div>
+    ${notes.list.length ? notes.list.map((n) => `<div class="bp-item ${n.productId ? 'clickable' : ''}" data-n="${n.id}">${noteHtml(n)}</div>`).join('')
+      : '<p class="bp-empty">No notifications yet.<br><span class="muted">Stock changes from the phone or other users will show here.</span></p>'}`;
+  $('bpClear')?.addEventListener('click', () => { notes.list = []; notes.unread = 0; saveNotes(); drawBell(); });
+  panel.querySelectorAll('[data-n]').forEach((el) => el.addEventListener('click', () => {
+    const n = notes.list.find((x) => x.id === el.dataset.n);
+    if (n?.productId && productById(n.productId)) { toggleBell(false); productDetail(n.productId); }
+  }));
+}
+
+function toggleBell(open = $('bellPanel').classList.contains('hidden')) {
+  $('bellPanel').classList.toggle('hidden', !open);
+  $('bellBtn').setAttribute('aria-expanded', String(open));
+  if (open) { notes.unread = 0; saveNotes(); }
+  drawBell();
+}
+$('bellBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleBell(); });
+document.addEventListener('click', (e) => { if (!e.target.closest('.bellwrap')) $('bellPanel').classList.add('hidden'); });
+
 // =============================================================== dashboard
 
 const ICON = {
@@ -311,6 +412,7 @@ const ICON = {
 const icon = (k, cls = '') => `<svg class="ico ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>`;
 
 function renderDashboard(v) {
+  const firstPaint = !v.querySelector('.hero');
   const list = active();
   const low = list.filter((p) => stockState(p) === 'low'), out = list.filter((p) => stockState(p) === 'out');
   const value = list.reduce((s, p) => s + (p.stock || 0) * (p.costCents || 0), 0);
@@ -381,7 +483,7 @@ function renderDashboard(v) {
       </ol>
       ${manager() ? `<div class="demo"><div><b>Preparing a demo?</b><span class="sub">Fill this store with 40 products, 5 suppliers and 35 days of deliveries and sales. Sample records stay in the history and cannot be deleted, so use a demo store.</span></div><button class="btn primary" id="loadSample">Load sample data</button></div>` : ''}
     </section>`}
-    <div class="kpis">
+    <div class="kpis ${firstPaint ? 'anim' : ''}">
       ${kpi('#/products', 'box', 'navy', 'Products', list.length, `${data.categories.filter((c) => c.active !== false).length} categories`)}
       ${kpi('#/products', 'alert', low.length ? 'warn' : 'calm', 'Low stock', low.length, low.length ? 'at or below minimum' : 'all above minimum')}
       ${kpi('#/products', 'empty', out.length ? 'danger' : 'calm', 'Out of stock', out.length, out.length ? 'cannot be sold now' : 'nothing is out')}
