@@ -66,7 +66,14 @@ export async function loadContext(user) {
   const u = await getDoc(doc(db, `users/${user.uid}`));
   if (!u.exists()) throw new AppError('This account is not linked to a store. Ask the owner to add you.');
   const storeId = u.data().storeId;
-  const m = await getDoc(doc(db, `stores/${storeId}/members/${user.uid}`));
+  let m;
+  try {
+    m = await getDoc(doc(db, `stores/${storeId}/members/${user.uid}`));
+  } catch (e) {
+    // A deactivated member may no longer read the store (security rules).
+    if (String(e?.code || e).includes('permission-denied')) throw new AppError('This account was deactivated by the owner.');
+    throw e;
+  }
   if (!m.exists() || m.data().active === false) throw new AppError('This account was deactivated by the owner.');
   const s = await getDoc(doc(db, `stores/${storeId}`));
   Object.assign(ctx, {

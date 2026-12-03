@@ -36,7 +36,7 @@ service cloud.firestore {
       allow delete: if false;
 
       match /members/{uid} {
-        allow read: if isMember(storeId);
+        allow read: if isMember(storeId) || (signedIn() && request.auth.uid == uid);  // own record, even when deactivated
         allow create: if signedIn() && (
           (uid == request.auth.uid && storeId == request.auth.uid
             && getAfter(/databases/$(database)/documents/stores/$(storeId)).data.ownerUid == request.auth.uid
