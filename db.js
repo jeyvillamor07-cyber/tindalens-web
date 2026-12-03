@@ -291,3 +291,29 @@ export async function expireLot(lot) {
     return qty;
   });
 }
+
+// ------------------------------------------------------------ sample data
+
+/**
+ * Fills an empty store with realistic demo data (suppliers, 40 products, 35 days of
+ * deliveries, sales and write-offs, expiry batches). Owner or manager only.
+ * The rules keep history forever, so this is meant for a demo store.
+ */
+export async function loadSampleStore(onProgress = () => {}) {
+  const { buildSampleStore } = await import('./sample.js');
+  const s = buildSampleStore(newId);
+  const now = new Date();
+  const writes = [];
+  for (const x of s.suppliers) { const { id, ...f } = x; writes.push([ref('suppliers', id), f]); }
+  for (const x of s.products) { const { id, ...f } = x; writes.push([ref('products', id), { ...f, active: true, createdAt: now, updatedAt: now }]); }
+  for (const x of s.purchases) { const { id, ...f } = x; writes.push([ref('purchases', id), { ...f, ...by() }]); }
+  for (const m of s.movements) writes.push([ref('movements', newId('movements')), { ...m, ...by() }]);
+  for (const l of s.lots) writes.push([ref('lots', newId('lots')), l]);
+  for (let i = 0; i < writes.length; i += 400) {
+    const b = writeBatch(db);
+    for (const [r, f] of writes.slice(i, i + 400)) b.set(r, f);
+    await b.commit();
+    onProgress(Math.min(writes.length, i + 400), writes.length);
+  }
+  return { products: s.products.length, movements: s.movements.length, purchases: s.purchases.length };
+}

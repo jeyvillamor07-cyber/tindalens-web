@@ -1,7 +1,7 @@
 import { auth, configured, onAuthStateChanged, sendPasswordResetEmail } from './firebase.js';
 import {
   ctx, friendly, AppError, signIn, logOut, createStore, loadContext, addMember, setMember, renameStore, listen,
-  movementsBetween, saveProduct, setProductActive, saveNamed, stockIn, stockOut, countStock, expireLot,
+  movementsBetween, saveProduct, setProductActive, saveNamed, stockIn, stockOut, countStock, expireLot, loadSampleStore,
 } from './db.js';
 import {
   peso, esc, parseMoney, centsToInput, parseQty, toDate, when, dateOnly, isoDate, addDays, startOfDay, stockState,
@@ -298,49 +298,163 @@ function refresh() {
 
 // =============================================================== dashboard
 
+const ICON = {
+  box: '<path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/>',
+  alert: '<path d="M12 3l10 18H2L12 3zM12 10v5M12 18h.01"/>',
+  empty: '<circle cx="12" cy="12" r="9"/><path d="M8 8l8 8M16 8l-8 8"/>',
+  coins: '<ellipse cx="9" cy="7" rx="6" ry="3"/><path d="M3 7v5c0 1.7 2.7 3 6 3s6-1.3 6-3V7M15 11c3.3 0 6 1.3 6 3v4c0 1.7-2.7 3-6 3s-6-1.3-6-3"/>',
+  cart: '<path d="M3 4h2l2.4 11h11L21 8H6.2M9 20h.01M18 20h.01"/>',
+  trend: '<path d="M3 17l6-6 4 4 8-8M15 7h6v6"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', in: '<path d="M12 4v12M6 10l6 6 6-6M4 20h16"/>', out: '<path d="M12 20V8M6 14l6-6 6 6M4 4h16"/>',
+  check: '<path d="M5 12l5 5L20 7"/>', clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6"/>',
+};
+const icon = (k, cls = '') => `<svg class="ico ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>`;
+
 function renderDashboard(v) {
   const list = active();
   const low = list.filter((p) => stockState(p) === 'low'), out = list.filter((p) => stockState(p) === 'out');
   const value = list.reduce((s, p) => s + (p.stock || 0) * (p.costCents || 0), 0);
+  const retail = list.reduce((s, p) => s + (p.stock || 0) * (p.priceCents || 0), 0);
   const days = soldPerDay(data.movements, 14);
   const today = days[days.length - 1];
-  const week = days.slice(-7).reduce((s, d) => ({ u: s.u + d.units, c: s.c + d.cents }), { u: 0, c: 0 });
-  const plan = planRestock(list, sold30());
-  const expiring = data.lots.filter((l) => (toDate(l.expiresOn) ?? 0) <= addDays(new Date(), 7));
+  const sum = (a) => a.reduce((s, d) => ({ u: s.u + d.units, c: s.c + d.cents }), { u: 0, c: 0 });
+  const week = sum(days.slice(-7)), prev = sum(days.slice(0, 7));
+  const trend = prev.c ? Math.round(((week.c - prev.c) / prev.c) * 100) : null;
+  const s30 = sold30();
+  const plan = planRestock(list, s30);
+  const soon = addDays(new Date(), 7);
+  const expiring = data.lots.filter((l) => (toDate(l.expiresOn) ?? 0) <= soon)
+    .sort((a, b) => (toDate(a.expiresOn) ?? 0) - (toDate(b.expiresOn) ?? 0));
+  const hour = new Date().getHours();
+  const hello = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const first = String(ctx.name || '').split(' ')[0];
 
-  const W = 640, H = 230, pad = 24, max = Math.max(1, ...days.map((d) => d.units)), bw = (W - pad * 2) / days.length;
-  const bars = days.map((d, i) => {
-    const h = ((H - 56) * d.units) / max, x = pad + i * bw + 3, y = H - 30 - h;
-    const lab = d.day.toLocaleDateString('en-PH', { month: 'short', day: 'numeric' });
-    return `<rect class="bar" x="${x}" y="${y}" width="${bw - 6}" height="${h}" rx="3"><title>${lab}: ${d.units} units, ${peso(d.cents)}</title></rect>` +
-      (d.units ? `<text x="${x + (bw - 6) / 2}" y="${y - 5}" text-anchor="middle">${d.units}</text>` : '') +
-      (i % 2 === 1 ? `<text x="${x + (bw - 6) / 2}" y="${H - 10}" text-anchor="middle">${lab}</text>` : '');
-  }).join('');
+  // Best sellers (30 days) by sales value.
+  const rev = {};
+  for (const m of data.movements) {
+    if (m.type !== 'sale' || (toDate(m.at) ?? 0) < addDays(new Date(), -30)) continue;
+    rev[m.productId] = (rev[m.productId] || 0) + Math.abs(m.qty) * (m.priceCents || 0);
+  }
+  const best = Object.entries(rev).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([id, c]) => ({ p: productById(id), c, u: s30[id] || 0 })).filter((x) => x.p);
+  const bestMax = Math.max(1, ...best.map((x) => x.c));
+  const attention = [...out, ...low].slice(0, 6);
+  const recent = data.movements.slice(0, 7);
+
+  // Sales chart: area line of sales value per day.
+  const W = 720, H = 250, L = 52, R = 14, T = 18, B = 34;
+  const maxC = Math.max(days.some((d) => d.cents) ? 1 : 300000, ...days.map((d) => d.cents));
+  const step = niceStep(maxC / 3);
+  const top = Math.max(step, Math.ceil(maxC / step) * step);
+  const X = (i) => L + (i * (W - L - R)) / (days.length - 1), Y = (c) => T + (H - T - B) * (1 - c / top);
+  const pts = days.map((d, i) => [X(i), Y(d.cents)]);
+  const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  const area = `${line} L${X(days.length - 1)} ${H - B} L${L} ${H - B} Z`;
+  const grid = [0, 1, 2, 3].map((k) => { const c = (top / 3) * k, y = Y(c); return `<line class="grid" x1="${L}" x2="${W - R}" y1="${y}" y2="${y}"/><text class="yl" x="${L - 8}" y="${y + 4}" text-anchor="end">${c >= 100000 ? '₱' + Math.round(c / 100000) + 'k' : '₱' + Math.round(c / 100)}</text>`; }).join('');
+  const xl = days.map((d, i) => (i % 2 === (days.length - 1) % 2) ? `<text x="${X(i)}" y="${H - 12}" text-anchor="middle">${i === days.length - 1 ? 'Today' : d.day.toLocaleDateString('en-PH', { month: 'short', day: 'numeric' })}</text>` : '').join('');
+  const dots = days.map((d, i) => `<circle class="dot ${i === days.length - 1 ? 'now' : ''}" cx="${pts[i][0]}" cy="${pts[i][1]}" r="${i === days.length - 1 ? 5 : 3.5}"><title>${d.day.toLocaleDateString('en-PH', { weekday: 'short', month: 'short', day: 'numeric' })}: ${peso(d.cents)} · ${d.units} units</title></circle>`).join('');
+  const hasSales = days.some((d) => d.units);
+  const bestDay = days.slice(0, -1).reduce((a, d) => (d.cents > a.cents ? d : a), days[0]);
+  const profit7 = data.movements.filter((m) => m.type === 'sale' && (toDate(m.at) ?? 0) >= startOfDay(addDays(new Date(), -6)))
+    .reduce((t, m) => t + Math.abs(m.qty) * ((m.priceCents || 0) - (m.unitCostCents || 0)), 0);
+
+  const kpi = (href, ico, tone, label, val, sub) =>
+    `<a class="kpi ${tone}" href="${href}"><span class="kpi-ico">${icon(ico)}</span><span class="kpi-txt"><span class="muted">${label}</span><b>${val}</b>${sub ? `<span class="sub">${sub}</span>` : ''}</span></a>`;
+  const trendTxt = trend == null ? 'vs. previous 7 days' : `<span class="${trend >= 0 ? 'up' : 'down'}">${trend >= 0 ? '▲' : '▼'} ${Math.abs(trend)}%</span> vs. previous 7 days`;
 
   v.innerHTML = `
-    ${list.length ? '' : `<div class="banner warn"><b>Your inventory is empty.</b> Start in <a href="#/products">Products → Add product</a>, then record deliveries in <a href="#/stock-in">Stock in</a>.</div>`}
-    <div class="kpis">
-      <div class="kpi"><span class="muted">Products</span><b>${list.length}</b></div>
-      <div class="kpi ${low.length ? 'warn' : ''}"><span class="muted">Low stock</span><b>${low.length}</b></div>
-      <div class="kpi ${out.length ? 'danger' : ''}"><span class="muted">Out of stock</span><b>${out.length}</b></div>
-      <div class="kpi"><span class="muted">Stock value (cost)</span><b>${peso(value)}</b></div>
-      <div class="kpi good"><span class="muted">Sold today</span><b>${today.units}</b><span class="sub">${peso(today.cents)}</span></div>
-      <div class="kpi"><span class="muted">Sold last 7 days</span><b>${week.u}</b><span class="sub">${peso(week.c)}</span></div>
-    </div>
-    <div class="cols">
-      <div class="card"><h2>Units sold, last 14 days</h2><div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Units sold per day">
-        <line class="axis" x1="${pad}" x2="${W - pad}" y1="${H - 30}" y2="${H - 30}"/>${bars}</svg></div></div>
-      <div class="card">
-        <h2>Do I need to restock?</h2>
-        ${plan.needed
-          ? `<p><b class="minus">Yes</b> — ${plan.needed} product(s), about <b>${peso(plan.total)}</b> without a budget limit.</p>
-             ${plan.items.slice(0, 6).map((it) => `<div class="list-item" data-p="${it.p.id}"><span>${esc(it.p.name)}<span class="sub">${esc(it.why)}</span></span><b>Buy ${it.buy}</b></div>`).join('')}
-             <a class="btn wide" href="#/restock" style="display:block;text-align:center;text-decoration:none">Open Smart Restock</a>`
-          : '<p><b class="plus">Not yet.</b> Every product has enough stock for the next 7 days.</p>'}
-        ${expiring.length ? `<div class="banner warn" style="margin:14px 0 0">${expiring.length} batch(es) expire within 7 days. <a href="#/expiring">Check them</a>.</div>` : ''}
+    <section class="hero">
+      <div><p class="hello">${hello}, ${esc(first)} 👋</p>
+        <p class="muted">${new Date().toLocaleDateString('en-PH', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })} · ${esc(ctx.storeName)}</p></div>
+      <div class="quick">
+        <button class="qbtn" id="qAdd">${icon('plus')}Add product</button>
+        <a class="qbtn" href="#/stock-in">${icon('in')}Stock in</a>
+        <a class="qbtn primary" href="#/stock-out">${icon('out')}Stock out</a>
       </div>
+    </section>
+    ${list.length ? '' : `
+    <section class="card start">
+      <div class="start-head">${icon('spark', 'big')}<div><h2>Let's set up ${esc(ctx.storeName)}</h2><p class="muted">Three steps and the dashboard fills itself.</p></div></div>
+      <ol class="steps">
+        <li><b>Add your products</b><span>Name, barcode, cost, price and minimum stock.</span><a href="#/products">Products →</a></li>
+        <li><b>Record deliveries</b><span>Each delivery from a supplier goes in Stock in.</span><a href="#/stock-in">Stock in →</a></li>
+        <li><b>Record sales</b><span>Sold, damaged or used items go in Stock out — or scan with the phone.</span><a href="#/stock-out">Stock out →</a></li>
+      </ol>
+      ${manager() ? `<div class="demo"><div><b>Preparing a demo?</b><span class="sub">Fill this store with 40 products, 5 suppliers and 35 days of deliveries and sales. Sample records stay in the history and cannot be deleted, so use a demo store.</span></div><button class="btn primary" id="loadSample">Load sample data</button></div>` : ''}
+    </section>`}
+    <div class="kpis">
+      ${kpi('#/products', 'box', 'navy', 'Products', list.length, `${data.categories.filter((c) => c.active !== false).length} categories`)}
+      ${kpi('#/products', 'alert', low.length ? 'warn' : 'calm', 'Low stock', low.length, low.length ? 'at or below minimum' : 'all above minimum')}
+      ${kpi('#/products', 'empty', out.length ? 'danger' : 'calm', 'Out of stock', out.length, out.length ? 'cannot be sold now' : 'nothing is out')}
+      ${kpi('#/products', 'coins', 'navy', 'Stock value', peso(value), `${peso(retail)} at selling price`)}
+      ${kpi('#/history', 'cart', 'good', 'Sold today', peso(today.cents), `${today.units} units`)}
+      ${kpi('#/reports', 'trend', 'good', 'Sales, last 7 days', peso(week.c), trendTxt)}
+    </div>
+    <div class="dash-grid">
+      <section class="card chart-card">
+        <div class="card-head"><div><h2>Sales, last 14 days</h2><p class="muted">${hasSales ? `${sum(days).u} units · ${peso(sum(days).c)}` : 'No sales recorded yet'}</p></div><a class="more" href="#/reports">Reports →</a></div>
+        <div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Sales value per day, last 14 days">
+          <defs><linearGradient id="fillG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0e8c8c" stop-opacity=".28"/><stop offset="1" stop-color="#0e8c8c" stop-opacity="0"/></linearGradient></defs>
+          ${grid}<path class="area" d="${area}"/><path class="line" d="${line}"/>${dots}${xl}</svg>
+          ${hasSales ? '' : '<div class="chart-empty">Sales you record in <a href="#/stock-out">Stock out</a> (or scan with the phone) will appear here.</div>'}</div>
+        ${hasSales ? `<div class="mini">
+          <div><span class="muted">Daily average</span><b>${peso(Math.round(sum(days.slice(0, -1)).c / 13))}</b></div>
+          <div><span class="muted">Best day</span><b>${peso(bestDay.cents)}</b><span class="sub">${bestDay.day.toLocaleDateString('en-PH', { weekday: 'short', month: 'short', day: 'numeric' })}</span></div>
+          <div><span class="muted">Gross profit, 7 days</span><b>${peso(profit7)}</b><span class="sub">${week.c ? Math.round((profit7 / week.c) * 100) : 0}% margin</span></div>
+          <div><span class="muted">Units per day</span><b>${Math.round(sum(days.slice(0, -1)).u / 13)}</b></div>
+        </div>` : ''}
+      </section>
+      <section class="card restock-card ${plan.needed ? 'need' : 'fine'}">
+        <div class="card-head"><h2>Do I need to restock?</h2></div>
+        ${plan.needed
+          ? `<div class="verdict yes">${icon('alert')}<div><b>Yes — ${plan.needed} product${plan.needed > 1 ? 's' : ''}</b><span>About ${peso(plan.total)} to buy</span></div></div>
+             <div class="rlist">${plan.items.slice(0, 4).map((it) => `<div class="ritem" data-p="${it.p.id}"><span><b>${esc(it.p.name)}</b><span class="sub">${esc(it.why)}</span></span><span class="buy">Buy ${it.buy}</span></div>`).join('')}</div>
+             <a class="btn primary wide" href="#/restock">Open Smart Restock</a>`
+          : `<div class="verdict no">${icon('check')}<div><b>Not yet</b><span>${list.length ? 'Every product has enough stock for the next 7 days.' : 'Add products to get a restock plan.'}</span></div></div>`}
+      </section>
+      <section class="card">
+        <div class="card-head"><h2>Best sellers</h2><span class="muted">last 30 days</span></div>
+        ${best.length ? best.map((x, i) => `<div class="best" data-p="${x.p.id}"><span class="rank">${i + 1}</span><span class="bname"><b>${esc(x.p.name)}</b><span class="track"><span style="width:${Math.max(6, (x.c / bestMax) * 100)}%"></span></span></span><span class="bval"><b>${peso(x.c)}</b><span class="sub">${x.u} sold</span></span></div>`).join('') : '<p class="empty-s">No sales in the last 30 days.</p>'}
+      </section>
+      <section class="card">
+        <div class="card-head"><h2>Needs attention</h2><a class="more" href="#/products">All products →</a></div>
+        ${attention.length || expiring.length ? `
+          ${attention.map((p) => `<div class="att" data-p="${p.id}"><span class="pill ${stockState(p) === 'out' ? 'bad' : 'warn'}">${stockState(p) === 'out' ? 'Out' : 'Low'}</span><span class="aname">${esc(p.name)}</span><span class="muted">${p.stock} / min ${p.minStock}</span></div>`).join('')}
+          ${expiring.slice(0, 3).map((l) => { const d = Math.ceil(((toDate(l.expiresOn) ?? new Date()) - startOfDay(new Date())) / 86400000); return `<a class="att" href="#/expiring"><span class="pill ${d <= 0 ? 'bad' : 'warn'}">${icon('clock')}${d <= 0 ? 'Expired' : d + 'd'}</span><span class="aname">${esc(l.productName)}</span><span class="muted">${l.remaining} pcs</span></a>`; }).join('')}`
+          : `<div class="verdict no small">${icon('check')}<div><b>All good</b><span>No low, out-of-stock or expiring items.</span></div></div>`}
+      </section>
+      <section class="card">
+        <div class="card-head"><h2>Recent activity</h2><a class="more" href="#/history">Stock history →</a></div>
+        ${recent.length ? recent.map((m) => `<div class="act"><span class="adot ${m.qty > 0 ? 'in' : 'out'}">${m.qty > 0 ? '+' : '−'}</span><span class="aname"><b>${esc(m.productName)}</b><span class="sub">${esc(MOVEMENT_LABELS[m.type] || m.type)} · ${esc(m.by || '')}</span></span><span class="aq ${m.qty > 0 ? 'plus' : 'minus'}">${m.qty > 0 ? '+' : '−'}${Math.abs(m.qty)}</span><span class="atime muted">${ago(m.at)}</span></div>`).join('') : '<p class="empty-s">Nothing recorded yet.</p>'}
+      </section>
     </div>`;
   v.querySelectorAll('[data-p]').forEach((el) => el.addEventListener('click', () => productDetail(el.dataset.p)));
+  $('qAdd')?.addEventListener('click', () => productForm());
+  const k = v.querySelectorAll('.kpi');
+  ['all', 'low', 'out', 'all'].forEach((f, i) => k[i]?.addEventListener('click', () => { ui.invFilter = f; }));
+  $('loadSample')?.addEventListener('click', async (e) => {
+    if (!confirm('Load sample data into this store?\n\n40 products, 5 suppliers and 35 days of deliveries and sales will be added. The history cannot be deleted later, so use a demo store.')) return;
+    const btn = e.currentTarget;
+    await busy(btn, async () => {
+      const r = await loadSampleStore((n, t) => { btn.textContent = `Saving ${Math.round((n / t) * 100)}%…`; });
+      toast(`Sample data loaded: ${r.products} products, ${r.purchases} deliveries, ${r.movements} stock records.`);
+    });
+  });
+}
+
+function niceStep(x) {
+  const p = 10 ** Math.floor(Math.log10(Math.max(1, x)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= x) return m * p;
+  return 10 * p;
+}
+
+function ago(v) {
+  const d = toDate(v); if (!d) return '';
+  const s = (Date.now() - d) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  if (s < 86400 * 7) return Math.floor(s / 86400) + 'd ago';
+  return dateOnly(d);
 }
 
 // ================================================================ products
