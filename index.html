@@ -32,6 +32,27 @@
         <button class="btn primary wide" type="submit">Create store</button>
         <p class="muted small">You become the Owner. You can add managers and staff later in Users.</p>
       </form>
+      <form id="resetForm" class="hidden" novalidate>
+        <h2 class="rs-title" id="rsTitle">Set a new password</h2>
+        <p class="muted" id="rsFor">Checking your link…</p>
+        <div id="rsFields" class="hidden">
+          <label>New password <span class="muted">(at least 6 characters)</span><input id="rsPass" type="password" autocomplete="new-password" minlength="6"></label>
+          <label>Type it again<input id="rsPass2" type="password" autocomplete="new-password" minlength="6"></label>
+          <button class="btn primary wide" type="submit" id="rsSave">Save new password</button>
+        </div>
+        <div id="rsBad" class="hidden">
+          <div class="info bad"><b>This link can no longer be used.</b>
+            <ul><li>A reset link works <b>once</b> and for about <b>1 hour</b>.</li><li>Each new request <b>cancels the older links</b> — open only the newest email.</li></ul></div>
+          <label>Your email<input id="rsEmail" type="email" autocomplete="username"></label>
+          <button class="btn primary wide" type="button" id="rsResend">Send me a new link</button>
+        </div>
+        <div id="rsDone" class="hidden">
+          <div class="info ok"><b>✓ Password changed.</b><br>You can now sign in with your new password.</div>
+          <button class="btn primary wide" type="button" id="rsSignin">Go to sign in</button>
+        </div>
+        <button class="link" type="button" id="rsBack">← Back to sign in</button>
+      </form>
+      <div id="authInfo" class="info ok hidden"></div>
       <p id="authError" class="error hidden"></p>
     </div>
   </section>

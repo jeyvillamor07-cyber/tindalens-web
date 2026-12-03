@@ -1,4 +1,4 @@
-import { auth, configured, onAuthStateChanged, sendPasswordResetEmail } from './firebase.js';
+import { auth, configured, onAuthStateChanged, sendPasswordResetEmail, verifyPasswordResetCode, confirmPasswordReset } from './firebase.js';
 import {
   ctx, friendly, AppError, signIn, logOut, createStore, loadContext, addMember, setMember, renameStore, listen,
   movementsBetween, saveProduct, setProductActive, saveNamed, stockIn, stockOut, countStock, expireLot, loadSampleStore,
@@ -164,14 +164,94 @@ $('createForm').addEventListener('submit', async (e) => {
   }
 });
 
+// ------------------------------------------------------------ password reset
+// The emailed link opens this page (?mode=resetPassword&oobCode=…) when the Firebase
+// template's action URL points here; the code is used only when the user saves.
+const linkParams = new URLSearchParams(location.search);
+let resetCode = linkParams.get('mode') === 'resetPassword' ? linkParams.get('oobCode') : null;
+const RESET_WAIT = 60;
+
+function showAuthInfo(html) { $('authInfo').innerHTML = html; $('authInfo').classList.remove('hidden'); }
+
+async function sendResetLink(email, btn) {
+  if (!email) throw new AppError('Type your email first.');
+  await sendPasswordResetEmail(auth, email, { url: location.origin + location.pathname });
+  showAuthInfo(`<b>Check your email: ${esc(email)}</b><ul><li>Open the <b>newest</b> email from TindaLens AI (look in Spam too).</li><li>The link works <b>once</b> and for about <b>1 hour</b>.</li><li>Asking again cancels this link, so wait for the email first.</li></ul>`);
+  let left = RESET_WAIT;
+  const label = btn.textContent;
+  btn.disabled = true;
+  const t = setInterval(() => {
+    btn.textContent = `Send again in ${--left}s`;
+    if (left <= 0) { clearInterval(t); btn.disabled = false; btn.textContent = label; }
+  }, 1000);
+  btn.textContent = `Send again in ${left}s`;
+}
+
 $('forgotBtn').addEventListener('click', async () => {
-  const email = $('siEmail').value.trim();
-  if (!email) return authError(new AppError('Type your email first, then tap "Forgot password?".'));
-  try {
-    await sendPasswordResetEmail(auth, email);
-    toast('A password reset link was sent to ' + email);
-  } catch (err) { authError(err); }
+  $('authError').classList.add('hidden');
+  try { await sendResetLink($('siEmail').value.trim(), $('forgotBtn')); }
+  catch (err) { authError(err.code ? err : new AppError('Type your email first, then tap "Forgot password?".')); }
 });
+
+function leaveReset(email = '') {
+  resetCode = null;
+  history.replaceState(null, '', location.pathname + location.hash);
+  $('resetForm').classList.add('hidden');
+  $('authTabs').classList.remove('hidden');
+  document.querySelector('#authTabs [data-a=signin]').click();
+  if (email) $('siEmail').value = email;
+  $('authInfo').classList.add('hidden');
+  (email ? $('siPassword') : $('siEmail')).focus();
+}
+
+async function openReset(code) {
+  $('authTabs').classList.add('hidden');
+  $('signinForm').classList.add('hidden');
+  $('createForm').classList.add('hidden');
+  $('authError').classList.add('hidden');
+  $('authInfo').classList.add('hidden');
+  $('resetForm').classList.remove('hidden');
+  ['rsFields', 'rsBad', 'rsDone'].forEach((id) => $(id).classList.add('hidden'));
+  $('rsTitle').textContent = 'Set a new password';
+  $('rsFor').textContent = 'Checking your link…';
+  try {
+    const email = await verifyPasswordResetCode(auth, code);
+    $('rsFor').innerHTML = `For <b>${esc(email)}</b>`;
+    $('rsFields').classList.remove('hidden');
+    $('rsEmail').value = email;
+    $('rsPass').focus();
+  } catch (err) {
+    $('rsTitle').textContent = 'Try again with a new link';
+    $('rsFor').textContent = '';
+    $('rsBad').classList.remove('hidden');
+  }
+}
+
+$('resetForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('authError').classList.add('hidden');
+  const p1 = $('rsPass').value, p2 = $('rsPass2').value;
+  if (p1.length < 6) return authError(new AppError('The password must have at least 6 characters.'));
+  if (p1 !== p2) return authError(new AppError('The two passwords are not the same.'));
+  const btn = $('rsSave');
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    await confirmPasswordReset(auth, resetCode, p1);
+    $('rsFields').classList.add('hidden');
+    $('rsFor').textContent = '';
+    $('rsTitle').textContent = 'All set';
+    $('rsDone').classList.remove('hidden');
+  } catch (err) {
+    authError(err);
+    if (String(err.code).includes('action-code')) { $('rsFields').classList.add('hidden'); $('rsBad').classList.remove('hidden'); }
+  } finally { btn.disabled = false; btn.textContent = 'Save new password'; }
+});
+$('rsResend').addEventListener('click', async () => {
+  $('authError').classList.add('hidden');
+  try { await sendResetLink($('rsEmail').value.trim(), $('rsResend')); } catch (err) { authError(err); }
+});
+$('rsSignin').addEventListener('click', () => leaveReset($('rsEmail').value.trim()));
+$('rsBack').addEventListener('click', () => leaveReset());
 
 $('logoutBtn').addEventListener('click', () => logOut());
 $('menuBtn').addEventListener('click', () => document.querySelector('.side').classList.toggle('open'));
@@ -211,6 +291,7 @@ if (!configured) {
 } else {
   onAuthStateChanged(auth, async (user) => {
     $('boot').classList.add('hidden');
+    if (user && resetCode) { await logOut(); return; } // a reset link opens the reset page signed out
     if (!user) {
       stopListening?.();
       stopListening = null;
@@ -220,6 +301,7 @@ if (!configured) {
       document.querySelectorAll('.pw input').forEach((i) => { if (i.type === 'text') i.nextSibling.click(); });
       $('app').classList.add('hidden');
       $('auth').classList.remove('hidden');
+      if (resetCode) openReset(resetCode);
       return;
     }
     if (creatingStore) return;
@@ -1141,6 +1223,6 @@ function renderSettings(v) {
     toast('Store name saved.');
   });
   $('stReset').onclick = async () => {
-    try { await sendPasswordResetEmail(auth, ctx.email); toast('Reset link sent to ' + ctx.email); } catch (e) { fail(e); }
+    try { await sendPasswordResetEmail(auth, ctx.email, { url: location.origin + location.pathname }); toast('Reset link sent to ' + ctx.email); } catch (e) { fail(e); }
   };
 }

@@ -23,6 +23,7 @@ export function friendly(e) {
   const c = String(e?.code || e?.message || e);
   if (c.includes('email-already-in-use')) return 'This email already has an account.';
   if (c.includes('invalid-credential') || c.includes('wrong-password') || c.includes('user-not-found')) return 'Wrong email or password.';
+  if (c.includes('expired-action-code') || c.includes('invalid-action-code')) return 'This reset link has expired or was already used. Ask for a new link below.';
   if (c.includes('weak-password')) return 'The password must have at least 6 characters.';
   if (c.includes('invalid-email')) return 'That email address is not valid.';
   if (c.includes('too-many-requests')) return 'Too many tries. Wait a minute and try again.';
