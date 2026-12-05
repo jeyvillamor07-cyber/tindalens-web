@@ -1,0 +1,3 @@
+# TindaLens AI is a private, sign-in-only inventory system: keep it out of search results.
+User-agent: *
+Disallow: /

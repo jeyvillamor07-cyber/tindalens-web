@@ -383,67 +383,102 @@ function refresh() {
 }
 
 // =========================================================== notifications
-// New stock changes from other devices or users (for example the phone scanner)
-// pop up in the corner and are kept in the bell list. Own saves in this tab are skipped.
-const notes = { ready: false, seen: new Set(), prev: null, list: [], unread: 0, selfUntil: 0 };
+// Notifications. The bell keeps a HISTORY of this month's stock changes and the
+// low / out-of-stock alerts they caused. It is built from the store's movements in
+// Firestore, so it is the same on every computer and survives sign-out and refresh.
+// On the 1st of each month the list starts empty again (last month's notes drop off).
+// New changes made by others (for example the phone scanner) also pop up in the corner.
+const notes = { ready: false, seen: new Set(), prev: null, selfUntil: 0, lastSeen: 0, show: 50, hist: [] };
 const NOTE_ICON = {
   in: '<path d="M12 5v14M5 12h14"/>', out: '<path d="M5 12h14"/>',
   out_alert: '<circle cx="12" cy="12" r="9"/><path d="M8 8l8 8M16 8l-8 8"/>', low_alert: '<path d="M12 3l10 18H2L12 3zM12 10v5M12 18h.01"/>',
   many: '<path d="M4 6h16M4 12h16M4 18h10"/>',
 };
-const noteKey = () => `tl_notes_${ctx.storeId}`;
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const monthStart = (d = new Date()) => new Date(d.getFullYear(), d.getMonth(), 1);
+const seenKey = () => `tl_seen_${ctx.storeId}_${ctx.uid}`;
+
 function resetNotes() {
-  Object.assign(notes, { ready: false, seen: new Set(), prev: null, list: [], unread: 0 });
-  try { const s = JSON.parse(localStorage.getItem(noteKey()) || 'null'); if (s) Object.assign(notes, { list: s.list || [], unread: s.unread || 0 }); } catch { /* storage off */ }
+  Object.assign(notes, { ready: false, seen: new Set(), prev: null, show: 50, hist: [] });
+  try { localStorage.removeItem(`tl_notes_${ctx.storeId}`); } catch { /* old list, no longer used */ }
+  let v = null;
+  try { v = Number(localStorage.getItem(seenKey())) || null; } catch { /* storage off */ }
+  notes.lastSeen = v ?? Date.now(); // first time on this browser: start with nothing unread
+  if (v == null) saveSeen();
   drawBell();
 }
-function saveNotes() { try { localStorage.setItem(noteKey(), JSON.stringify({ list: notes.list.slice(0, 40), unread: notes.unread })); } catch { /* storage off */ } }
+function saveSeen() { try { localStorage.setItem(seenKey(), String(notes.lastSeen)); } catch { /* storage off */ } }
+
+/** One note per movement this month, plus an alert when it made the product low or out. */
+function buildHistory() {
+  const from = monthStart().getTime(), list = [];
+  for (const m of data.movements) {
+    const at = toDate(m.at)?.getTime(); if (!at || at < from) continue;
+    const q = Math.abs(m.qty || 0), who = m.byUid === ctx.uid ? 'you' : (m.by || 'someone');
+    const label = MOVEMENT_LABELS[m.type] || m.type;
+    const title = m.qty > 0 ? `+${q} ${m.productName}` : `${m.type === 'sale' ? 'Sold' : label} ${q} × ${m.productName}`;
+    const base = { at, productId: m.productId, mine: m.byUid === ctx.uid };
+    const min = productById(m.productId)?.minStock ?? 0, before = m.before ?? null, after = m.after ?? null;
+    if (before != null && after != null && after < before) {
+      if (after <= 0 && before > 0) list.push({ ...base, id: m.id + ':a', kind: 'out_alert', title: `${m.productName} is out of stock`, text: `After ${label.toLowerCase()} by ${who}` });
+      else if (after <= min && before > min) list.push({ ...base, id: m.id + ':a', kind: 'low_alert', title: `${m.productName} is running low`, text: `${after} left · minimum ${min}` });
+    }
+    list.push({ ...base, id: m.id, kind: m.qty > 0 ? 'in' : 'out', title, text: `${label} · by ${who} · ${after ?? '?'} left` });
+  }
+  return list; // movements are already newest first
+}
+const unreadCount = () => notes.hist.filter((n) => !n.mine && n.at > notes.lastSeen).length;
 
 function watchMovements(rows) {
-  if (!notes.ready) { rows.forEach((m) => notes.seen.add(m.id)); notes.ready = true; return; }
+  notes.hist = buildHistory();
+  if (!notes.ready) { rows.forEach((m) => notes.seen.add(m.id)); notes.ready = true; drawBell(); return; }
   const fresh = rows.filter((m) => !notes.seen.has(m.id));
   fresh.forEach((m) => notes.seen.add(m.id));
   const others = fresh.filter((m) => !(m.byUid === ctx.uid && Date.now() < notes.selfUntil));
+  drawBell();
   if (!others.length) return;
   if (others.length > 4) {
     const who = [...new Set(others.map((m) => m.by || 'Someone'))].join(', ');
-    pushNote({ kind: 'many', title: `${others.length} stock changes`, text: `by ${who}` });
+    popNote({ kind: 'many', title: `${others.length} stock changes`, text: `by ${who}` });
     return;
   }
-  for (const m of others.slice().reverse()) {
-    const q = Math.abs(m.qty || 0);
-    const title = m.qty > 0 ? `+${q} ${m.productName}` : `${m.type === 'sale' ? 'Sold' : MOVEMENT_LABELS[m.type] || 'Out'} ${q} × ${m.productName}`;
-    pushNote({ kind: m.qty > 0 ? 'in' : 'out', title, text: `${MOVEMENT_LABELS[m.type] || m.type} · by ${m.by || 'someone'} · ${m.after ?? '?'} left`, productId: m.productId });
-  }
+  const ids = new Set(others.map((m) => m.id));
+  notes.hist.filter((n) => ids.has(n.id.replace(':a', ''))).slice(0, 4).reverse().forEach(popNote);
 }
 
 function watchProducts(rows) {
+  // Alerts that come from a stock change are in the history already; this pops up the
+  // ones that come from editing a product (for example raising its minimum stock).
   const now = Object.fromEntries(rows.filter((p) => p.active !== false).map((p) => [p.id, stockState(p)]));
-  if (notes.prev) {
+  if (notes.prev && Date.now() > notes.selfUntil) {
     for (const p of rows) {
       const before = notes.prev[p.id], after = now[p.id];
       if (!before || before === after) continue;
-      if (after === 'out') pushNote({ kind: 'out_alert', title: `${p.name} is out of stock`, text: 'Customers cannot buy it until you restock.', productId: p.id });
-      else if (after === 'low' && before === 'ok') pushNote({ kind: 'low_alert', title: `${p.name} is running low`, text: `${p.stock} left · minimum ${p.minStock}`, productId: p.id });
+      const fromStock = data.movements.some((m) => m.productId === p.id && Date.now() - (toDate(m.at)?.getTime() ?? 0) < 15000);
+      if (fromStock) continue;
+      if (after === 'out') popNote({ kind: 'out_alert', title: `${p.name} is out of stock`, text: 'Customers cannot buy it until you restock.', productId: p.id });
+      else if (after === 'low' && before === 'ok') popNote({ kind: 'low_alert', title: `${p.name} is running low`, text: `${p.stock} left · minimum ${p.minStock}`, productId: p.id });
     }
   }
   notes.prev = now;
-}
-
-function pushNote(n) {
-  const note = { id: uid(), at: Date.now(), ...n };
-  notes.list.unshift(note); notes.list = notes.list.slice(0, 40);
-  notes.unread++;
-  saveNotes(); drawBell(); popNote(note);
+  if (notes.ready) { notes.hist = buildHistory(); drawBell(); }
 }
 
 function noteHtml(n, pop = false) {
   const cls = n.kind.replace('_alert', '') + (n.kind.endsWith('alert') ? ' alert' : '');
   return `<span class="n-ico ${cls}"><svg viewBox="0 0 24 24" aria-hidden="true">${NOTE_ICON[n.kind] || NOTE_ICON.many}</svg></span>
-    <span class="n-txt"><b>${esc(n.title)}</b><span>${esc(n.text || '')}</span></span>${pop ? '<button class="n-x" aria-label="Dismiss">×</button>' : `<span class="n-time">${ago(n.at)}</span>`}`;
+    <span class="n-txt"><b>${esc(n.title)}</b><span>${esc(n.text || '')}</span></span>${pop ? '<button class="n-x" aria-label="Dismiss">×</button>' : `<span class="n-time">${clock(n.at)}</span>`}`;
+}
+function clock(t) { const d = new Date(t); return Date.now() - t < 3600000 ? ago(d) : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+function dayLabel(t) {
+  const d = startOfDay(new Date(t)), today = startOfDay(new Date());
+  const diff = Math.round((today - d) / 86400000);
+  if (diff === 0) return 'Today'; if (diff === 1) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
 function popNote(n) {
+  if (!$('bellPanel').classList.contains('hidden')) return; // the open list already shows it
   const box = $('notes');
   while (box.children.length >= 3) box.lastElementChild.remove();
   const el = document.createElement('div');
@@ -454,18 +489,27 @@ function popNote(n) {
 }
 
 function drawBell() {
-  const c = $('bellCount');
-  c.textContent = notes.unread > 9 ? '9+' : String(notes.unread);
-  c.classList.toggle('hidden', !notes.unread);
-  document.title = (notes.unread ? `(${notes.unread}) ` : '') + 'TindaLens AI — Inventory';
+  if (notes.hist.length && notes.hist[notes.hist.length - 1].at < monthStart().getTime()) notes.hist = buildHistory(); // a new month began
+  const unread = unreadCount(), c = $('bellCount');
+  c.textContent = unread > 9 ? '9+' : String(unread);
+  c.classList.toggle('hidden', !unread);
+  document.title = (unread ? `(${unread}) ` : '') + 'TindaLens AI — Inventory';
   const panel = $('bellPanel');
   if (panel.classList.contains('hidden')) return;
-  panel.innerHTML = `<div class="bp-head"><b>Notifications</b>${notes.list.length ? '<button class="link" id="bpClear">Clear all</button>' : ''}</div>
-    ${notes.list.length ? notes.list.map((n) => `<div class="bp-item ${n.productId ? 'clickable' : ''}" data-n="${n.id}">${noteHtml(n)}</div>`).join('')
-      : '<p class="bp-empty">No notifications yet.<br><span class="muted">Stock changes from the phone or other users will show here.</span></p>'}`;
-  $('bpClear')?.addEventListener('click', () => { notes.list = []; notes.unread = 0; saveNotes(); drawBell(); });
+  const now = new Date(), next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  const shown = notes.hist.slice(0, notes.show);
+  let day = '', rows = '';
+  for (const n of shown) {
+    const d = dayLabel(n.at);
+    if (d !== day) { rows += `<div class="bp-day">${d}</div>`; day = d; }
+    rows += `<div class="bp-item ${n.productId ? 'clickable' : ''} ${!n.mine && n.at > notes.panelSeen ? 'new' : ''}" data-n="${n.id}">${noteHtml(n)}</div>`;
+  }
+  panel.innerHTML = `<div class="bp-head"><div><b>Notifications</b><small>${MONTHS[now.getMonth()]} ${now.getFullYear()} · ${notes.hist.length} this month · clears on ${MONTHS[next.getMonth()].slice(0, 3)} 1</small></div></div>
+    ${shown.length ? rows + (notes.hist.length > notes.show ? `<button class="bp-more" id="bpMore">Show older (${notes.hist.length - notes.show} more)</button>` : '')
+      : '<p class="bp-empty">No notifications this month yet.<br><span class="muted">Stock changes from the phone or other users will show here.</span></p>'}`;
+  $('bpMore')?.addEventListener('click', (e) => { e.stopPropagation(); notes.show += 50; drawBell(); });
   panel.querySelectorAll('[data-n]').forEach((el) => el.addEventListener('click', () => {
-    const n = notes.list.find((x) => x.id === el.dataset.n);
+    const n = notes.hist.find((x) => x.id === el.dataset.n);
     if (n?.productId && productById(n.productId)) { toggleBell(false); productDetail(n.productId); }
   }));
 }
@@ -473,7 +517,7 @@ function drawBell() {
 function toggleBell(open = $('bellPanel').classList.contains('hidden')) {
   $('bellPanel').classList.toggle('hidden', !open);
   $('bellBtn').setAttribute('aria-expanded', String(open));
-  if (open) { notes.unread = 0; saveNotes(); }
+  if (open) { notes.panelSeen = notes.lastSeen; notes.show = 50; notes.lastSeen = Date.now(); saveSeen(); } // read now; the blue marks stay while it is open
   drawBell();
 }
 $('bellBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleBell(); });
@@ -577,7 +621,7 @@ function renderDashboard(v) {
       <section class="card chart-card">
         <div class="card-head"><div><h2>Sales, last 14 days</h2><p class="muted">${hasSales ? `${sum(days).u} units · ${peso(sum(days).c)}` : 'No sales recorded yet'}</p></div><a class="more" href="#/reports">Reports →</a></div>
         <div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Sales value per day, last 14 days">
-          <defs><linearGradient id="fillG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0e8c8c" stop-opacity=".28"/><stop offset="1" stop-color="#0e8c8c" stop-opacity="0"/></linearGradient></defs>
+          <defs><linearGradient id="fillG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b7b7b" stop-opacity=".28"/><stop offset="1" stop-color="#0b7b7b" stop-opacity="0"/></linearGradient></defs>
           ${grid}<path class="area" d="${area}"/><path class="line" d="${line}"/>${dots}${xl}</svg>
           ${hasSales ? '' : '<div class="chart-empty">Sales you record in <a href="#/stock-out">Stock out</a> (or scan with the phone) will appear here.</div>'}</div>
         ${hasSales ? `<div class="mini">
