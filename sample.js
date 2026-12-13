@@ -1,6 +1,7 @@
 // Sample store data for demos: realistic Philippine convenience-store products and
 // 35 days of deliveries, sales and write-offs. Pure function: no Firebase here.
 import { addDays, startOfDay } from './logic.js';
+import { suggestCategory } from './categories.js';
 
 const SUPPLIERS = [
   { key: 'coke', name: 'Coca-Cola Beverages PH', contact: 'Mark Reyes', phone: '0917 555 0101', weekday: 1 },
@@ -60,6 +61,13 @@ function rng(seed) {
   return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
 }
 
+
+/** Main and sub-category for a sample product: the suggestion, else its listed main. */
+function pickCategory(name, main) {
+  const g = suggestCategory(name);
+  return g ? { category: g.main, subcategory: g.sub } : { category: main, subcategory: '' };
+}
+
 /** Builds suppliers, products, purchases, movements and lots. Ids are made by [newId]. */
 export function buildSampleStore(newId, now = new Date(), days = 35) {
   const rand = rng(20261203);
@@ -67,7 +75,7 @@ export function buildSampleStore(newId, now = new Date(), days = 35) {
   const suppliers = SUPPLIERS.map((s) => ({ ...s, id: newId('suppliers') }));
   const sup = Object.fromEntries(suppliers.map((s) => [s.key, s]));
   const products = PRODUCTS.map(([name, barcode, category, sk, cost, price, min, target, rate, shelf, ending]) => ({
-    id: newId('products'), name, barcode, category, supplierId: sup[sk].id, supplierName: sup[sk].name,
+    id: newId('products'), name, barcode, ...pickCategory(name, category), supplierId: sup[sk].id, supplierName: sup[sk].name,
     costCents: cost, priceCents: price, minStock: min, targetStock: target, rate, shelf, ending, sk,
     stock: Math.round(target * (0.55 + rand() * 0.4)),
   }));

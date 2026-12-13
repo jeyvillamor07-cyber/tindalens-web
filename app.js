@@ -2,7 +2,9 @@ import { auth, configured, onAuthStateChanged, sendPasswordResetEmail, verifyPas
 import {
   ctx, friendly, AppError, signIn, logOut, createStore, loadContext, addMember, setMember, renameStore, listen,
   movementsBetween, saveProduct, setProductActive, saveNamed, stockIn, stockOut, countStock, expireLot, loadSampleStore,
+  saveCategory, addSuggestedCategories, setProductCategories,
 } from './db.js';
+import { suggestCategory, categoryLabel, TAXONOMY } from './categories.js';
 import {
   peso, esc, parseMoney, centsToInput, parseQty, toDate, when, dateOnly, isoDate, addDays, startOfDay, stockState,
   MOVEMENT_LABELS, OUT_REASONS, sold30ByProduct, soldPerDay, planRestock, summarize, toCsv, validateProduct,
@@ -10,6 +12,26 @@ import {
 } from './logic.js';
 
 const $ = (id) => document.getElementById(id);
+
+// ---- main and sub-categories: a category doc with parent '' is a main one,
+// with parent = a main's name it is a sub-category of that main.
+const mainCats = () => data.categories.filter((c) => !(c.parent || '') && c.active !== false).sort((a, b) => a.name.localeCompare(b.name));
+const subCats = (main) => data.categories.filter((c) => (c.parent || '') === main && c.active !== false).sort((a, b) => a.name.localeCompare(b.name));
+/** <option>s for a category filter: "Main (all)" then its subs, value "main" or "main/sub". */
+function categoryOptions(selected, { products = data.products } = {}) {
+  const mains = new Set([...mainCats().map((c) => c.name), ...products.map((p) => p.category).filter(Boolean)]);
+  return [...mains].sort().map((m) => {
+    const subs = new Set([...subCats(m).map((c) => c.name), ...products.filter((p) => p.category === m).map((p) => p.subcategory).filter(Boolean)]);
+    const n = (sub) => products.filter((p) => p.active !== false && p.category === m && (sub == null || p.subcategory === sub)).length;
+    return `<optgroup label="${esc(m)}"><option value="${esc(m)}" ${selected === m ? 'selected' : ''}>${esc(m)} — all (${n()})</option>
+      ${[...subs].sort().map((sb) => `<option value="${esc(m + '/' + sb)}" ${selected === m + '/' + sb ? 'selected' : ''}>${esc(sb)} (${n(sb)})</option>`).join('')}</optgroup>`;
+  }).join('');
+}
+function inCategory(p, value) {
+  if (!value) return true;
+  const i = value.indexOf('/');
+  return i < 0 ? p.category === value : p.category === value.slice(0, i) && p.subcategory === value.slice(i + 1);
+}
 const data = { products: [], categories: [], suppliers: [], lots: [], movements: [], members: [] };
 let stopListening = null;
 const ui = {
@@ -610,7 +632,7 @@ function renderDashboard(v) {
       ${manager() ? `<div class="demo"><div><b>Preparing a demo?</b><span class="sub">Fill this store with 40 products, 5 suppliers and 35 days of deliveries and sales. Sample records stay in the history and cannot be deleted, so use a demo store.</span></div><button class="btn primary" id="loadSample">Load sample data</button></div>` : ''}
     </section>`}
     <div class="kpis ${firstPaint ? 'anim' : ''}">
-      ${kpi('#/products', 'box', 'navy', 'Products', list.length, `${data.categories.filter((c) => c.active !== false).length} categories`)}
+      ${kpi('#/products', 'box', 'navy', 'Products', list.length, `${mainCats().length} categories`)}
       ${kpi('#/products', 'alert', low.length ? 'warn' : 'calm', 'Low stock', low.length, low.length ? 'at or below minimum' : 'all above minimum')}
       ${kpi('#/products', 'empty', out.length ? 'danger' : 'calm', 'Out of stock', out.length, out.length ? 'cannot be sold now' : 'nothing is out')}
       ${kpi('#/products', 'coins', 'navy', 'Stock value', peso(value), `${peso(retail)} at selling price`)}
@@ -692,7 +714,7 @@ function productRows() {
   return data.products.filter((p) =>
     (ui.showArchived ? p.active === false : p.active !== false) &&
     (!q || String(p.name).toLowerCase().includes(q) || String(p.barcode || '').includes(q)) &&
-    (!ui.invCategory || p.category === ui.invCategory) &&
+    inCategory(p, ui.invCategory) &&
     (ui.invFilter === 'all' || stockState(p) === ui.invFilter));
 }
 
@@ -700,25 +722,24 @@ function renderProducts(v) {
   $('pageActions').innerHTML = `<button class="btn" id="exportProducts">Export CSV</button>${'<button class="btn primary" id="addProduct">+ Add product</button>'}`;
   $('addProduct').onclick = () => productForm();
   $('exportProducts').onclick = () => download('tindalens_products.csv', [
-    ['Product', 'Barcode', 'Category', 'Supplier', 'Stock', 'Minimum', 'Target', 'Selling price', 'Unit cost', 'Sold 30 days'],
-    ...productRows().map((p) => [p.name, p.barcode, p.category, p.supplierName, p.stock, p.minStock, p.targetStock,
+    ['Product', 'Barcode', 'Category', 'Sub-category', 'Supplier', 'Stock', 'Minimum', 'Target', 'Selling price', 'Unit cost', 'Sold 30 days'],
+    ...productRows().map((p) => [p.name, p.barcode, p.category, p.subcategory || '', p.supplierName, p.stock, p.minStock, p.targetStock,
       (p.priceCents / 100).toFixed(2), (p.costCents / 100).toFixed(2), sold30()[p.id] || 0]),
   ]);
   const counts = { all: 0, low: 0, out: 0 };
   active().forEach((p) => { counts.all++; const s = stockState(p); if (s !== 'ok') counts[s]++; });
-  const cats = [...new Set(data.products.map((p) => p.category).filter(Boolean))].sort();
   const rows = productRows(), s30 = sold30();
   v.innerHTML = `
     <div class="toolbar">
       <input type="search" id="invSearch" placeholder="Search name or barcode" value="${esc(ui.invSearch)}">
-      <select id="invCategory"><option value="">All categories</option>${cats.map((c) => `<option ${c === ui.invCategory ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+      <select id="invCategory"><option value="">All categories</option>${categoryOptions(ui.invCategory)}</select>
       <div class="chips">${['all', 'low', 'out'].map((f) => `<button class="chip ${ui.invFilter === f ? 'active' : ''}" data-f="${f}">${{ all: 'All', low: 'Low', out: 'Out' }[f]} (${counts[f]})</button>`).join('')}</div>
       <label class="small" style="margin:0;display:flex;gap:6px;align-items:center;font-weight:600"><input type="checkbox" id="showArchived" style="width:auto" ${ui.showArchived ? 'checked' : ''}> Archived</label>
     </div>
     <div class="card flush">
       ${rows.length ? `<table class="table"><thead><tr><th>Product</th><th>Category</th><th class="num">Stock</th><th class="num">Min / target</th><th class="num">Price</th><th class="num">Unit cost</th><th class="num">Sold 30d</th></tr></thead><tbody>
       ${rows.map((p) => `<tr class="click" data-p="${p.id}"><td><b>${esc(p.name)}</b><span class="sub">${esc(p.barcode || 'no barcode')}${p.supplierName ? ' · ' + esc(p.supplierName) : ''}</span></td>
-        <td>${esc(p.category || '—')}</td><td class="num"><span class="stock ${stockState(p)}">${p.stock}</span></td>
+        <td>${p.category ? `${esc(p.category)}${p.subcategory ? `<span class="sub">${esc(p.subcategory)}</span>` : ''}` : '<span class="muted">—</span>'}</td><td class="num"><span class="stock ${stockState(p)}">${p.stock}</span></td>
         <td class="num">${p.minStock} / ${p.targetStock}</td><td class="num">${peso(p.priceCents)}</td><td class="num">${peso(p.costCents)}</td>
         <td class="num">${s30[p.id] || 0}</td></tr>`).join('')}</tbody></table>`
         : `<div class="empty">${data.products.length ? 'No products match.' : 'No products yet. Tap <b>+ Add product</b>.'}</div>`}
@@ -734,7 +755,6 @@ function renderProducts(v) {
 function productForm(p = null) {
   const edit = !!p;
   if (edit && !manager()) return toast('Only the owner or a manager can edit products.', true);
-  const cats = data.categories.filter((c) => c.active !== false).map((c) => c.name).sort();
   const sups = data.suppliers.filter((s) => s.active !== false).sort((a, b) => a.name.localeCompare(b.name));
   openModal(`
     <h2>${edit ? 'Edit product' : 'Add product'}</h2>
@@ -742,9 +762,13 @@ function productForm(p = null) {
       <label>Product name<span class="star">*</span><input id="pName" maxlength="80" value="${esc(p?.name || '')}" placeholder="e.g. Coca-Cola 1.5L"></label>
       <div class="grid2">
         <label>Barcode<input id="pBarcode" inputmode="numeric" value="${esc(p?.barcode || '')}" placeholder="Scan or type (optional)"></label>
-        <label>Category<select id="pCategory"><option value="">—</option>${cats.map((c) => `<option ${c === p?.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
+        <label>Supplier<select id="pSupplier"><option value="">—</option>${sups.map((s) => `<option value="${s.id}" ${s.id === p?.supplierId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
       </div>
-      <label>Supplier<select id="pSupplier"><option value="">—</option>${sups.map((s) => `<option value="${s.id}" ${s.id === p?.supplierId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+      <div class="grid2">
+        <label>Category<select id="pCategory"></select></label>
+        <label>Sub-category<select id="pSub"></select></label>
+      </div>
+      <p class="hint hidden" id="pCatHint"></p>
       <div class="grid2">
         <label>Unit cost ₱<span class="star">*</span><input id="pCost" inputmode="decimal" value="${centsToInput(p?.costCents)}" placeholder="0.00"></label>
         <label>Selling price ₱<span class="star">*</span><input id="pPrice" inputmode="decimal" value="${centsToInput(p?.priceCents)}" placeholder="0.00"></label>
@@ -763,6 +787,28 @@ function productForm(p = null) {
       </div>
     </form>`);
   $('pCancel').onclick = closeModal;
+  // Category pickers: the sub-category list follows the main one. While the person has not
+  // picked one, the product name suggests it ("Coke 1.5L" → Beverages › Softdrinks).
+  const fillMain = (main) => {
+    const mains = [...new Set([...mainCats().map((c) => c.name), main].filter(Boolean))].sort();
+    $('pCategory').innerHTML = `<option value="">—</option>${mains.map((m) => `<option ${m === main ? 'selected' : ''}>${esc(m)}</option>`).join('')}`;
+  };
+  const fillSub = (main, sub) => {
+    const subs = [...new Set([...subCats(main).map((c) => c.name), sub].filter(Boolean))].sort();
+    $('pSub').innerHTML = `<option value="">${main ? '— (none)' : 'Choose a category first'}</option>${subs.map((x) => `<option ${x === sub ? 'selected' : ''}>${esc(x)}</option>`).join('')}`;
+    $('pSub').disabled = !main;
+  };
+  fillMain(p?.category || ''); fillSub(p?.category || '', p?.subcategory || '');
+  let catTouched = !!p?.category;
+  $('pCategory').onchange = () => { catTouched = true; fillSub($('pCategory').value, ''); $('pCatHint').classList.add('hidden'); };
+  $('pSub').onchange = () => { catTouched = true; };
+  $('pName').addEventListener('input', () => {
+    if (catTouched) return;
+    const g = suggestCategory($('pName').value);
+    fillMain(g?.main || ''); fillSub(g?.main || '', g?.sub || '');
+    $('pCatHint').textContent = g ? `Suggested from the name: ${g.main} › ${g.sub}. Change it if it is wrong.` : '';
+    $('pCatHint').classList.toggle('hidden', !g);
+  });
   // Show a suggested selling price (cost + 20%) as a hint; never type into the field.
   $('pCost').addEventListener('input', () => {
     const c = parseMoney($('pCost').value);
@@ -780,6 +826,7 @@ function productForm(p = null) {
     const sup = data.suppliers.find((s) => s.id === $('pSupplier').value);
     const item = {
       id: p?.id, name: $('pName').value, barcode: $('pBarcode').value.trim(), category: $('pCategory').value,
+      subcategory: $('pCategory').value ? $('pSub').value : '',
       supplierId: sup?.id || '', supplierName: sup?.name || '',
       costCents: parseMoney($('pCost').value), priceCents: parseMoney($('pPrice').value),
       minStock: parseQty($('pMin').value, { allowZero: true }), targetStock: parseQty($('pTarget').value, { allowZero: true }),
@@ -814,7 +861,7 @@ function productDetail(id) {
   const margin = p.priceCents ? Math.round(((p.priceCents - p.costCents) / p.priceCents) * 100) : 0;
   openModal(`
     <h2>${esc(p.name)} ${p.active === false ? '<span class="pill">Archived</span>' : ''}</h2>
-    <p class="muted">${esc([p.barcode || 'no barcode', p.category, p.supplierName].filter(Boolean).join(' · '))}</p>
+    <p class="muted">${esc([p.barcode || 'no barcode', categoryLabel(p), p.supplierName].filter(Boolean).join(' · '))}</p>
     <div class="kpis">
       <div class="kpi"><span class="muted">Stock</span><b class="stock ${stockState(p)}">${p.stock}</b></div>
       <div class="kpi"><span class="muted">Min / target</span><b>${p.minStock} / ${p.targetStock}</b></div>
@@ -1201,7 +1248,101 @@ function namedList(v, kind, title, fields) {
 }
 
 function renderSuppliers(v) { namedList(v, 'suppliers', 'Supplier', [['contact', 'Contact person'], ['phone', 'Phone'], ['notes', 'Notes']]); }
-function renderCategories(v) { namedList(v, 'categories', 'Category', []); }
+function renderCategories(v) {
+  const prods = data.products.filter((p) => p.active !== false);
+  const count = (m, sub) => prods.filter((p) => p.category === m && (sub === undefined || (p.subcategory || '') === sub)).length;
+  const mains = [...new Set([...mainCats().map((c) => c.name), ...prods.map((p) => p.category).filter(Boolean)])].sort();
+  const missing = (() => {
+    const have = new Set(data.categories.map((c) => `${c.parent || ''}/${c.name}`.toLowerCase()));
+    return suggestedTaxonomyCount((k) => have.has(k.toLowerCase()));
+  })();
+  const unsorted = prods.filter((p) => !p.subcategory || !p.category);
+  $('pageActions').innerHTML = `<button class="btn" id="cSub">+ Sub-category</button><button class="btn primary" id="cMain">+ Main category</button>`;
+  v.innerHTML = `
+    ${missing ? `<div class="banner row"><div><b>${missing} suggested categories are not in your store yet.</b><br><span class="muted">Ready-made main and sub-categories for sari-sari stores, 7-Eleven and OSAVE. Nothing you made is changed.</span></div><button class="btn primary" id="cPreset">Add them</button></div>` : ''}
+    ${unsorted.length ? `<div class="banner row warn"><div><b>${unsorted.length} product(s) have no sub-category.</b><br><span class="muted">TindaLens can suggest one from each product's name. You check the list before anything is saved.</span></div><button class="btn primary" id="cSort">Sort them</button></div>` : ''}
+    <div class="cat-grid">
+      ${mains.map((m) => {
+        const doc = data.categories.find((c) => !(c.parent || '') && c.name === m);
+        const subs = [...new Set([...subCats(m).map((c) => c.name), ...prods.filter((p) => p.category === m).map((p) => p.subcategory).filter(Boolean)])].sort();
+        const none = count(m, '');
+        return `<div class="card cat-card">
+          <div class="cat-head"><div><b>${esc(m)}</b><span class="muted">${count(m)} product(s)</span></div>
+            ${doc ? `<button class="btn small" data-edit="${doc.id}">Edit</button>` : '<span class="pill">not saved</span>'}</div>
+          <div class="cat-subs">
+            ${subs.map((sb) => { const d = data.categories.find((c) => (c.parent || '') === m && c.name === sb);
+              return `<button class="cat-chip" ${d ? `data-edit="${d.id}"` : `data-newsub="${esc(m)}" data-name="${esc(sb)}"`}>${esc(sb)} <span>${count(m, sb)}</span></button>`; }).join('')}
+            <button class="cat-chip add" data-newsub="${esc(m)}">+ Add</button>
+          </div>
+          ${none ? `<p class="muted small">${none} product(s) with no sub-category</p>` : ''}
+        </div>`;
+      }).join('') || '<div class="empty">No categories yet. Tap <b>Add them</b> above or <b>+ Main category</b>.</div>'}
+    </div>
+    ${data.categories.some((c) => c.active === false) ? `<p class="muted small">Hidden: ${data.categories.filter((c) => c.active === false).map((c) => `<a href="#" data-edit="${c.id}">${esc(c.parent ? c.parent + ' › ' : '')}${esc(c.name)}</a>`).join(', ')}</p>` : ''}`;
+  const form = (item = {}) => {
+    const isSub = item.parent !== undefined ? !!item.parent : false;
+    const mainsList = mainCats().map((c) => c.name);
+    openModal(`<h2>${item.id ? 'Edit' : 'Add'} ${isSub ? 'sub-category' : 'main category'}</h2><form id="cForm">
+      ${isSub ? `<label>Main category<span class="star">*</span><select id="cParent">${mainsList.map((m) => `<option ${m === item.parent ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></label>` : ''}
+      <label>Name<span class="star">*</span><input id="cName" maxlength="40" value="${esc(item.name || '')}" placeholder="${isSub ? 'e.g. Softdrinks' : 'e.g. Beverages'}"></label>
+      ${item.id ? `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cActive" style="width:auto" ${item.active !== false ? 'checked' : ''}> Active (shown in lists)</label>
+        <p class="muted small">${isSub ? count(item.parent, item.name) : count(item.name)} product(s) use it. A new name is copied to them.</p>` : ''}
+      <p id="cError" class="error hidden"></p>
+      <div class="form-actions"><button type="button" class="btn" id="cCancel">Cancel</button><button class="btn primary" id="cSave">Save</button></div></form>`);
+    $('cCancel').onclick = closeModal;
+    $('cForm').onsubmit = (e) => {
+      e.preventDefault();
+      const name = $('cName').value.trim(), parent = isSub ? $('cParent').value : '';
+      if (!name) return showErr('cError', 'Enter a name.');
+      if (isSub && !parent) return showErr('cError', 'Add a main category first.');
+      const dup = data.categories.find((x) => x.id !== item.id && (x.parent || '') === parent && x.name.trim().toLowerCase() === name.toLowerCase());
+      if (dup) return showErr('cError', `"${dup.name}" already exists${parent ? ' in ' + parent : ''}.`);
+      const out = { id: item.id, name, parent };
+      if (item.id) out.active = $('cActive').checked;
+      busy($('cSave'), async () => { await saveCategory(out, { products: data.products, all: data.categories }); toast('Saved.'); closeModal(); });
+    };
+  };
+  $('cMain').onclick = () => form({ parent: '' });
+  $('cSub').onclick = () => (mainCats().length ? form({ parent: mainCats()[0].name }) : toast('Add a main category first.', true));
+  v.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = (e) => { e.preventDefault(); const c = data.categories.find((x) => x.id === b.dataset.edit); form({ ...c, parent: c.parent || '' }); }));
+  v.querySelectorAll('[data-newsub]').forEach((b) => (b.onclick = () => form({ parent: b.dataset.newsub, name: b.dataset.name || '' })));
+  if ($('cPreset')) $('cPreset').onclick = () => busy($('cPreset'), async () => { const n = await addSuggestedCategories(data.categories); toast(`${n} categories added.`); });
+  if ($('cSort')) $('cSort').onclick = () => sortProductsDialog(unsorted);
+}
+
+function suggestedTaxonomyCount(has) {
+  let n = 0;
+  for (const t of TAXONOMY) {
+    if (!has(`/${t.main}`)) n++;
+    for (const [sub] of t.subs) if (!has(`${t.main}/${sub}`)) n++;
+  }
+  return n;
+}
+
+/** Shows the suggested category for each product; saves the ticked ones in one go. */
+function sortProductsDialog(list) {
+  const rows = list.map((p) => ({ p, g: suggestCategory(p.name) }));
+  const found = rows.filter((r) => r.g), none = rows.filter((r) => !r.g);
+  openModal(`<h2>Sort products into categories</h2>
+    <p class="muted">${found.length} suggestion(s) from the product names. Untick any that are wrong, then save. ${none.length ? `${none.length} product(s) had no match: set those in <b>Edit product</b>.` : ''}</p>
+    ${found.length ? `<div class="sort-list"><table class="table"><thead><tr><th></th><th>Product</th><th>Now</th><th>Suggested</th></tr></thead><tbody>
+      ${found.map((r, i) => `<tr><td><input type="checkbox" data-i="${i}" checked style="width:auto"></td><td><b>${esc(r.p.name)}</b></td>
+        <td class="muted">${esc(categoryLabel(r.p) || '—')}</td><td>${esc(r.g.main)} › <b>${esc(r.g.sub)}</b></td></tr>`).join('')}</tbody></table></div>` : ''}
+    ${none.length ? `<p class="muted small">No match: ${none.slice(0, 12).map((r) => esc(r.p.name)).join(', ')}${none.length > 12 ? '…' : ''}</p>` : ''}
+    <div class="form-actions"><button class="btn" id="sCancel">Cancel</button>${found.length ? `<button class="btn primary" id="sSave">Save ${found.length}</button>` : ''}</div>`);
+  $('sCancel').onclick = closeModal;
+  const boxes = () => [...document.querySelectorAll('.sort-list [data-i]')];
+  boxes().forEach((b) => (b.onchange = () => { $('sSave').textContent = `Save ${boxes().filter((x) => x.checked).length}`; }));
+  if ($('sSave')) $('sSave').onclick = () => busy($('sSave'), async () => {
+    const pick = boxes().filter((b) => b.checked).map((b) => found[+b.dataset.i]);
+    if (!pick.length) return closeModal();
+    // Make sure each suggested main and sub-category exists in the store too.
+    await addSuggestedCategories(data.categories, new Set(pick.map((r) => `${r.g.main}/${r.g.sub}`)));
+    await setProductCategories(pick.map((r) => ({ id: r.p.id, category: r.g.main, subcategory: r.g.sub })));
+    toast(`${pick.length} product(s) sorted.`);
+    closeModal();
+  });
+}
 
 // =================================================================== users
 

@@ -6,6 +6,7 @@ import {
   runTransaction, writeBatch,
 } from './firebase.js';
 import { weightedCost, fefo, addDays } from './logic.js';
+import { TAXONOMY } from './categories.js';
 
 export class AppError extends Error {}
 
@@ -53,10 +54,11 @@ export async function createStore({ storeName, fullName, email, password }) {
   b.set(doc(db, `stores/${uid}/members/${uid}`), { name: fullName.trim(), email: email.trim(), role: 'owner', active: true, createdAt: now });
   b.set(doc(db, `users/${uid}`), { storeId: uid });
   await b.commit();
-  // Starter categories (a second write: the rules check that the owner now exists).
+  // Starter main and sub-categories (a second write: the rules check that the owner now exists).
   const c = writeBatch(db);
-  for (const name of ['Beverages', 'Snacks', 'Noodles', 'Canned goods', 'Milk & coffee', 'Condiments', 'Personal care', 'Household']) {
-    c.set(doc(collection(db, `stores/${uid}/categories`)), { name, active: true });
+  for (const t of TAXONOMY) {
+    c.set(doc(collection(db, `stores/${uid}/categories`)), { name: t.main, parent: '', active: true });
+    for (const [sub] of t.subs) c.set(doc(collection(db, `stores/${uid}/categories`)), { name: sub, parent: t.main, active: true });
   }
   await c.commit();
 }
@@ -136,7 +138,7 @@ export async function movementsBetween(from, to) {
 export async function saveProduct(p, { openingStock = 0, expiresOn = null } = {}) {
   const now = new Date();
   const fields = {
-    name: p.name.trim(), barcode: (p.barcode || '').trim(), category: p.category || '',
+    name: p.name.trim(), barcode: (p.barcode || '').trim(), category: p.category || '', subcategory: p.subcategory || '',
     supplierId: p.supplierId || '', supplierName: p.supplierName || '',
     priceCents: p.priceCents, minStock: p.minStock, targetStock: p.targetStock, updatedAt: now,
   };
@@ -163,6 +165,66 @@ export async function saveProduct(p, { openingStock = 0, expiresOn = null } = {}
 }
 
 export const setProductActive = (id, active) => updateDoc(ref('products', id), { active, updatedAt: new Date() });
+
+/** Runs many writes in batches of 400 (Firestore allows 500 a batch). */
+async function batched(writes) {
+  for (let i = 0; i < writes.length; i += 400) {
+    const b = writeBatch(db);
+    for (const w of writes.slice(i, i + 400)) w(b);
+    await b.commit();
+  }
+}
+
+/**
+ * Saves a main category (parent '') or a sub-category (parent = its main's name).
+ * A rename is copied to every product that uses the old name, so nothing is orphaned.
+ * [products] is the current product list; [all] the current categories.
+ */
+export async function saveCategory(item, { products = [], all = [] } = {}) {
+  const name = (item.name || '').trim(), parent = (item.parent || '').trim();
+  if (!name) throw new AppError('Enter a name.');
+  const old = item.id ? all.find((c) => c.id === item.id) : null;
+  const writes = [];
+  const fields = { name, parent };
+  if (item.active != null) fields.active = item.active;
+  if (old) writes.push((b) => b.update(ref('categories', old.id), fields));
+  else writes.push((b) => b.set(ref('categories', newId('categories')), { ...fields, active: true }));
+  if (old && (old.name !== name || (old.parent || '') !== parent)) {
+    const now = new Date();
+    if (!(old.parent || '')) {
+      // A main category: its products and its sub-categories follow the new name.
+      for (const p of products.filter((x) => x.category === old.name)) writes.push((b) => b.update(ref('products', p.id), { category: name, updatedAt: now }));
+      for (const c of all.filter((x) => (x.parent || '') === old.name)) writes.push((b) => b.update(ref('categories', c.id), { parent: name }));
+    } else {
+      for (const p of products.filter((x) => x.category === (old.parent || '') && x.subcategory === old.name)) {
+        writes.push((b) => b.update(ref('products', p.id), { category: parent, subcategory: name, updatedAt: now }));
+      }
+    }
+  }
+  await batched(writes);
+}
+
+/** Adds the suggested main and sub-categories that the store does not have yet. Returns how many. */
+export async function addSuggestedCategories(all = [], only = null) {
+  const have = new Set(all.map((c) => `${c.parent || ''}/${c.name}`.toLowerCase()));
+  const writes = [];
+  for (const t of TAXONOMY) {
+    if (only && ![...only].some((k) => k.startsWith(t.main + '/'))) continue;
+    if (!have.has(`/${t.main}`.toLowerCase())) writes.push((b) => b.set(ref('categories', newId('categories')), { name: t.main, parent: '', active: true }));
+    for (const [sub] of t.subs) {
+      if (only && !only.has(`${t.main}/${sub}`)) continue;
+      if (!have.has(`${t.main}/${sub}`.toLowerCase())) writes.push((b) => b.set(ref('categories', newId('categories')), { name: sub, parent: t.main, active: true }));
+    }
+  }
+  await batched(writes);
+  return writes.length;
+}
+
+/** Sets the main and sub-category of many products at once: [{id, category, subcategory}]. */
+export async function setProductCategories(list) {
+  const now = new Date();
+  await batched(list.map((x) => (b) => b.update(ref('products', x.id), { category: x.category, subcategory: x.subcategory || '', updatedAt: now })));
+}
 
 export async function saveNamed(kind, item) {
   const name = (item.name || '').trim();
