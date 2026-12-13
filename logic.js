@@ -244,3 +244,66 @@ export function searchProducts(products, text, max = 8) {
 
 export const ROLE_LABELS = { owner: 'Owner', manager: 'Manager', staff: 'Staff' };
 export const canManage = (role) => role === 'owner' || role === 'manager';
+
+// ------------------------------------------------------------------ sizes
+// A product's size: how many ml, L, g, kg or pieces in one item. Stored as
+// { size, unit, packOf } on the product; when empty it is read from the name
+// ("Coca-Cola 1.5L" → 1.5 L, "SkyFlakes 10 x 25g" → 10 × 25 g).
+
+export const SIZE_UNITS = ['ml', 'L', 'g', 'kg', 'pcs'];
+
+const UNIT_WORDS = { ml: 'ml', l: 'L', ltr: 'L', liter: 'L', liters: 'L', litre: 'L', litres: 'L', g: 'g', gm: 'g', grams: 'g', kg: 'kg', pcs: 'pcs', pc: 'pcs', s: 'pcs' };
+
+/** Size read from a product name, or null. */
+export function parseSize(name) {
+  const t = ` ${String(name || '').toLowerCase().replace(/,/g, '.')} `;
+  const pack = t.match(/(\d+)\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(ml|l|ltr|liters?|litres?|g|gm|grams|kg)\b/);
+  if (pack) return { size: +pack[2], unit: UNIT_WORDS[pack[3]], packOf: +pack[1] };
+  const all = [...t.matchAll(/(?:^|[^a-z0-9])(\d+(?:\.\d+)?)\s*(ml|l|ltr|liters?|litres?|g|gm|grams|kg|pcs|pc|s)(?![a-z0-9])/g)];
+  if (!all.length) return null;
+  // A volume or weight beats a piece count ("Sprite 1.5L 2s" is 1.5 L).
+  const measures = all.filter((x) => UNIT_WORDS[x[2]] !== 'pcs');
+  const m = (measures.length ? measures : all).at(-1);
+  const size = +m[1];
+  return size > 0 ? { size, unit: UNIT_WORDS[m[2]], packOf: 0 } : null;
+}
+
+/** The size saved on the product, else the one in its name (marked guessed). */
+export function sizeOf(p) {
+  if (p?.size > 0 && SIZE_UNITS.includes(p.unit)) return { size: p.size, unit: p.unit, packOf: p.packOf || 0, guessed: false };
+  const s = parseSize(p?.name);
+  return s ? { ...s, guessed: true } : null;
+}
+
+const num = (n) => Number(n).toLocaleString('en-PH', { maximumFractionDigits: 3 });
+
+/** "1.5 L (1,500 ml)", "290 ml", "155 g", "1 kg (1,000 g)", "10 × 25 g", "24 pcs"; '' if none. */
+export function formatSize(s) {
+  if (!s) return '';
+  let main = `${num(s.size)} ${s.unit}`;
+  if (s.unit === 'L') main += ` (${num(s.size * 1000)} ml)`;
+  if (s.unit === 'kg') main += ` (${num(s.size * 1000)} g)`;
+  if (s.unit === 'ml' && s.size >= 1000) main += ` (${num(s.size / 1000)} L)`;
+  if (s.unit === 'g' && s.size >= 1000) main += ` (${num(s.size / 1000)} kg)`;
+  return s.packOf > 1 ? `${s.packOf} × ${main}` : main;
+}
+
+/** Size in ml or g (pieces as they are), to sort products from small to big. */
+export function sizeValue(s) {
+  if (!s) return Infinity;
+  const base = s.unit === 'L' || s.unit === 'kg' ? s.size * 1000 : s.size;
+  return base * (s.packOf > 1 ? s.packOf : 1);
+}
+
+/**
+ * Price for comparing sizes: per 100 ml (ml, L), per 100 g (g, kg) or per piece.
+ * {cents, per} or null. "Coke 290ml ₱20" → {cents: 690, per: '100 ml'}.
+ */
+export function unitPrice(priceCents, s) {
+  if (!s || !(priceCents > 0)) return null;
+  const v = sizeValue(s);
+  if (!(v > 0) || v === Infinity) return null;
+  if (s.unit === 'pcs') return { cents: Math.round(priceCents / v), per: 'pc' };
+  const per = s.unit === 'ml' || s.unit === 'L' ? '100 ml' : '100 g';
+  return { cents: Math.round((priceCents * 100) / v), per };
+}

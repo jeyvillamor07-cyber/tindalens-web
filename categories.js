@@ -9,6 +9,13 @@ export const TAXONOMY = [
     ['Water', 'water, absolute, wilkins, nature spring, summit'],
     ['Energy & sports drinks', 'cobra, sting, gatorade, pocari, extra joss, red bull, monster, energy drink'],
   ] },
+  { main: 'Alcoholic drinks', subs: [
+    ['Beer', 'beer, red horse, pale pilsen, san mig light, san miguel light, san miguel pale, cerveza negra, flavored beer, colt 45, heineken, tiger beer, strong ice, super dry'],
+    ['Gin', 'gin, ginebra, gsm blue, gin bilog, kwatro kantos, frasco'],
+    ['Rum', 'rum, rhum, tanduay, white castle, anejo'],
+    ['Brandy', 'brandy, emperador, alfonso, fundador, generoso, primera'],
+    ['Wine, vodka & others', 'wine, novellino, vodka, smirnoff, whisky, whiskey, tanduay ice, mule, lambanog, soju, alcoholic drink'],
+  ] },
   { main: 'Milk & coffee', subs: [
     ['Coffee', 'coffee, nescafe, kopiko, great taste, san mig, blend 45, 3in1, 3 in 1, kape'],
     ['Chocolate drinks', 'milo, ovaltine, swiss miss, chuckie, cocoa'],
@@ -73,6 +80,7 @@ export const TAXONOMY = [
 // Order of the checks: a more specific group first ("laundry soap" is detergent, not body soap;
 // "powdered milk" is milk, not baby powder; "cup noodles" before noodles).
 const ORDER = [
+  'Alcoholic drinks/Wine, vodka & others', 'Alcoholic drinks/Beer', 'Alcoholic drinks/Gin', 'Alcoholic drinks/Rum', 'Alcoholic drinks/Brandy',
   'Household/Detergent & fabric care', 'Milk & coffee/Powdered milk', 'Milk & coffee/Evaporated & condensed',
   'Noodles/Cup noodles', 'Noodles/Pancit canton', 'Frozen & chilled/Ice cream & ice', 'Personal care/Feminine care',
   'Household/Tissue & paper', 'Baby care/Diapers', 'Baby care/Baby wipes & others',
@@ -100,3 +108,7 @@ export function suggestCategory(name) {
 
 /** "Beverages › Softdrinks", or just the main. */
 export const categoryLabel = (p) => [p.category, p.subcategory].filter(Boolean).join(' › ');
+
+/** Main categories that may be sold only to buyers 18 years old and above. */
+export const ADULT_MAINS = ['Alcoholic drinks', 'Tobacco'];
+export const isAdultOnly = (p) => ADULT_MAINS.includes(p?.category);

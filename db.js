@@ -57,8 +57,8 @@ export async function createStore({ storeName, fullName, email, password }) {
   // Starter main and sub-categories (a second write: the rules check that the owner now exists).
   const c = writeBatch(db);
   for (const t of TAXONOMY) {
-    c.set(doc(collection(db, `stores/${uid}/categories`)), { name: t.main, parent: '', active: true });
-    for (const [sub] of t.subs) c.set(doc(collection(db, `stores/${uid}/categories`)), { name: sub, parent: t.main, active: true });
+    c.set(doc(collection(db, `stores/${uid}/categories`)), { name: t.main, parent: '', active: true, preset: `/${t.main}` });
+    for (const [sub] of t.subs) c.set(doc(collection(db, `stores/${uid}/categories`)), { name: sub, parent: t.main, active: true, preset: `${t.main}/${sub}` });
   }
   await c.commit();
 }
@@ -141,6 +141,7 @@ export async function saveProduct(p, { openingStock = 0, expiresOn = null } = {}
     name: p.name.trim(), barcode: (p.barcode || '').trim(), category: p.category || '', subcategory: p.subcategory || '',
     supplierId: p.supplierId || '', supplierName: p.supplierName || '',
     priceCents: p.priceCents, minStock: p.minStock, targetStock: p.targetStock, updatedAt: now,
+    size: p.size || 0, unit: p.unit || '', packOf: p.packOf || 0,
   };
   if (p.id) {
     await updateDoc(ref('products', p.id), { ...fields, costCents: p.costCents });
@@ -206,18 +207,25 @@ export async function saveCategory(item, { products = [], all = [] } = {}) {
 
 /** Adds the suggested main and sub-categories that the store does not have yet. Returns how many. */
 export async function addSuggestedCategories(all = [], only = null) {
-  const have = new Set(all.map((c) => `${c.parent || ''}/${c.name}`.toLowerCase()));
+  // "preset" remembers which suggested category a doc was made from, so a renamed one is not added again.
+  const have = new Set(all.flatMap((c) => [`${c.parent || ''}/${c.name}`.toLowerCase(), String(c.preset || '').toLowerCase()]));
   const writes = [];
   for (const t of TAXONOMY) {
     if (only && ![...only].some((k) => k.startsWith(t.main + '/'))) continue;
-    if (!have.has(`/${t.main}`.toLowerCase())) writes.push((b) => b.set(ref('categories', newId('categories')), { name: t.main, parent: '', active: true }));
+    if (!have.has(`/${t.main}`.toLowerCase())) writes.push((b) => b.set(ref('categories', newId('categories')), { name: t.main, parent: '', active: true, preset: `/${t.main}` }));
     for (const [sub] of t.subs) {
       if (only && !only.has(`${t.main}/${sub}`)) continue;
-      if (!have.has(`${t.main}/${sub}`.toLowerCase())) writes.push((b) => b.set(ref('categories', newId('categories')), { name: sub, parent: t.main, active: true }));
+      if (!have.has(`${t.main}/${sub}`.toLowerCase())) writes.push((b) => b.set(ref('categories', newId('categories')), { name: sub, parent: t.main, active: true, preset: `${t.main}/${sub}` }));
     }
   }
   await batched(writes);
   return writes.length;
+}
+
+/** Sets the size of many products at once: [{id, size, unit}]. */
+export async function setProductSizes(list) {
+  const now = new Date();
+  await batched(list.map((x) => (b) => b.update(ref('products', x.id), { size: x.size, unit: x.unit, updatedAt: now })));
 }
 
 /** Sets the main and sub-category of many products at once: [{id, category, subcategory}]. */
@@ -371,11 +379,48 @@ export async function expireLot(lot) {
  */
 export async function loadSampleStore(onProgress = () => {}) {
   const { buildSampleStore } = await import('./sample.js');
+  return writeSample(buildSampleStore(newId), onProgress);
+}
+
+/**
+ * Adds only the sample products that the store does not have yet (by name), with their
+ * deliveries, sales and batches, so every category has some data. Existing products,
+ * stock and history are not touched. Suppliers with the same name are reused.
+ */
+export async function loadSampleTopUp({ products = [], suppliers = [], categories = [] } = {}, onProgress = () => {}) {
+  const { buildSampleStore } = await import('./sample.js');
   const s = buildSampleStore(newId);
+  const have = new Set(products.map((p) => String(p.name).trim().toLowerCase()));
+  const add = s.products.filter((p) => !have.has(p.name.toLowerCase()));
+  if (!add.length) return { products: 0, movements: 0, purchases: 0 };
+  const ids = new Set(add.map((p) => p.id));
+  const sup = {};
+  for (const x of s.suppliers) {
+    const e = suppliers.find((y) => y.name.trim().toLowerCase() === x.name.toLowerCase());
+    sup[x.id] = e ? { id: e.id, name: e.name, isNew: false } : { id: x.id, name: x.name, isNew: true };
+  }
+  const usedSup = new Set(add.map((p) => p.supplierId));
+  const part = {
+    suppliers: s.suppliers.filter((x) => sup[x.id].isNew && usedSup.has(x.id)),
+    products: add.map((p) => ({ ...p, supplierId: sup[p.supplierId].id, supplierName: sup[p.supplierId].name })),
+    purchases: s.purchases.map((x) => {
+      const lines = x.lines.filter((l) => ids.has(l.productId));
+      return lines.length ? { ...x, supplierId: sup[x.supplierId].id, supplierName: sup[x.supplierId].name, lines,
+        totalCents: lines.reduce((t, l) => t + l.qty * l.unitCostCents, 0) } : null;
+    }).filter(Boolean),
+    movements: s.movements.filter((m) => ids.has(m.productId)),
+    lots: s.lots.filter((l) => ids.has(l.productId)),
+  };
+  // Make sure the main and sub-categories of the new products exist.
+  await addSuggestedCategories(categories, new Set(add.filter((p) => p.subcategory).map((p) => `${p.category}/${p.subcategory}`)));
+  return writeSample(part, onProgress);
+}
+
+async function writeSample(s, onProgress) {
   const now = new Date();
   const writes = [];
-  for (const x of s.suppliers) { const { id, ...f } = x; writes.push([ref('suppliers', id), f]); }
-  for (const x of s.products) { const { id, ...f } = x; writes.push([ref('products', id), { ...f, active: true, createdAt: now, updatedAt: now }]); }
+  for (const x of s.suppliers) { const { id, key, weekday, ...f } = x; writes.push([ref('suppliers', id), { ...f, active: true }]); }
+  for (const x of s.products) { const { id, rate, shelf, ending, sk, ...f } = x; writes.push([ref('products', id), { ...f, active: true, createdAt: now, updatedAt: now }]); }
   for (const x of s.purchases) { const { id, ...f } = x; writes.push([ref('purchases', id), { ...f, ...by() }]); }
   for (const m of s.movements) writes.push([ref('movements', newId('movements')), { ...m, ...by() }]);
   for (const l of s.lots) writes.push([ref('lots', newId('lots')), l]);

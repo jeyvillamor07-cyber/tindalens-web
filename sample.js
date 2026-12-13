@@ -1,6 +1,6 @@
 // Sample store data for demos: realistic Philippine convenience-store products and
 // 35 days of deliveries, sales and write-offs. Pure function: no Firebase here.
-import { addDays, startOfDay } from './logic.js';
+import { addDays, startOfDay, parseSize } from './logic.js';
 import { suggestCategory } from './categories.js';
 
 const SUPPLIERS = [
@@ -9,6 +9,8 @@ const SUPPLIERS = [
   { key: 'mega', name: 'Mega Distribution Cebu', contact: 'Joel Tan', phone: '0919 555 0303', weekday: 4 },
   { key: 'nestle', name: 'Nestlé Philippines', contact: 'Liza Santos', phone: '0920 555 0404', weekday: 3 },
   { key: 'unilever', name: 'Unilever-RFM Supply', contact: 'Ben Lim', phone: '0921 555 0505', weekday: 5 },
+  { key: 'smb', name: 'San Miguel Brewery & Ginebra Dealer', contact: 'Rico Dela Cruz', phone: '0922 555 0606', weekday: 6 },
+  { key: 'grocer', name: 'Cebu Rice & Grocery Supply', contact: 'Nena Ybanez', phone: '0923 555 0707', weekday: 2 },
 ];
 
 // name, barcode, category, supplier, cost, price (centavos), min, target, units per day, shelf-life days (0 = none), ending
@@ -54,6 +56,49 @@ const PRODUCTS = [
   ['Joy Dishwashing Liquid 250ml', '4800888200013', 'Household', 'unilever', 4100, 4900, 6, 18, 0.5, 0, 'ok'],
   ['Surf Powder Detergent 65g', '4800888300010', 'Household', 'unilever', 750, 1000, 24, 72, 3.1, 0, 'ok'],
   ['Zonrox Bleach 250ml', '4800888400017', 'Household', 'unilever', 2300, 2800, 6, 18, 0.5, 0, 'ok'],
+  // More products so every main and sub-category has some data.
+  ['Coca-Cola 1L', '4801981116102', 'Beverages', 'coke', 4800, 5800, 6, 18, 1.0, 0, 'ok'],
+  ['Mountain Dew 290ml', '4801981118243', 'Beverages', 'coke', 1500, 2000, 12, 36, 2.0, 0, 'ok'],
+  ['Zesto Orange Juice 200ml', '4800016661204', 'Beverages', 'mega', 900, 1200, 12, 48, 2.8, 0, 'ok'],
+  ['Absolute Distilled Water 1L', '4800016700019', 'Beverages', 'coke', 1800, 2500, 12, 36, 2.2, 0, 'ok'],
+  ['Cobra Energy Drink 350ml', '4801981119004', 'Beverages', 'coke', 2300, 2800, 6, 24, 1.5, 0, 'ok'],
+  ['Red Horse Beer 500ml', '4800049721015', 'Alcoholic drinks', 'smb', 6000, 7000, 12, 48, 3.5, 0, 'ok'],
+  ['Red Horse Beer 1L', '4800049721107', 'Alcoholic drinks', 'smb', 10500, 12500, 6, 24, 1.8, 0, 'ok'],
+  ['San Miguel Pale Pilsen 320ml', '4800049720018', 'Alcoholic drinks', 'smb', 4500, 5500, 12, 48, 2.6, 0, 'low'],
+  ['Ginebra San Miguel 350ml', '4800049730017', 'Alcoholic drinks', 'smb', 5800, 7000, 6, 24, 1.6, 0, 'ok'],
+  ['Ginebra San Miguel 700ml', '4800049730079', 'Alcoholic drinks', 'smb', 10800, 12800, 4, 12, 0.6, 0, 'ok'],
+  ['Tanduay Rhum 5 Years 375ml', '4800058100014', 'Alcoholic drinks', 'smb', 6800, 8000, 4, 12, 0.7, 0, 'ok'],
+  ['Emperador Light 1L', '4800036900016', 'Alcoholic drinks', 'smb', 15000, 17500, 4, 12, 0.5, 0, 'ok'],
+  ['Alfonso Light 700ml', '8410702500012', 'Alcoholic drinks', 'smb', 28000, 32000, 2, 6, 0.15, 0, 'ok'],
+  ['Tanduay Ice 330ml', '4800058200011', 'Alcoholic drinks', 'smb', 4000, 5000, 6, 24, 1.1, 0, 'out'],
+  ['Novellino Rosso Wine 750ml', '4800888600013', 'Alcoholic drinks', 'smb', 26000, 30000, 2, 6, 0.1, 0, 'ok'],
+  ['Dutch Mill Strawberry 180ml', '8851717030014', 'Milk & coffee', 'nestle', 1500, 1900, 12, 36, 1.8, 14, 'ok'],
+  ['Alaska Fresh Milk 1L', '4800092410010', 'Milk & coffee', 'nestle', 9000, 10500, 4, 12, 0.5, 10, 'ok'],
+  ['Royal Spaghetti 1kg', '4800016111112', 'Noodles', 'mega', 8800, 10500, 4, 12, 0.5, 0, 'ok'],
+  ['Excellent Bihon 227g', '4800016222221', 'Noodles', 'mega', 2700, 3300, 6, 18, 0.8, 0, 'ok'],
+  ['Del Monte Fruit Cocktail 432g', '4800024560014', 'Canned goods', 'mega', 6500, 7800, 4, 12, 0.3, 0, 'ok'],
+  ['Hunts Pork and Beans 230g', '4800024570013', 'Canned goods', 'mega', 2300, 2800, 6, 18, 0.7, 0, 'ok'],
+  ['Minola Cooking Oil 1L', '4800047110019', 'Condiments', 'grocer', 11000, 12800, 4, 12, 0.6, 0, 'ok'],
+  ['Baguio Cooking Oil 500ml', '4800047120018', 'Condiments', 'grocer', 6000, 7200, 4, 12, 0.7, 0, 'low'],
+  ['Rufina Patis 350ml', '4800047130017', 'Condiments', 'mega', 2800, 3400, 4, 12, 0.4, 0, 'ok'],
+  ['Barrio Fiesta Bagoong 250g', '4800047140016', 'Condiments', 'mega', 5800, 6900, 2, 8, 0.2, 0, 'ok'],
+  ['Dinorado Rice 1kg', '4800000100014', 'Rice & dry goods', 'grocer', 5600, 6500, 10, 40, 4.0, 0, 'ok'],
+  ['Sinandomeng Rice 1kg', '4800000100021', 'Rice & dry goods', 'grocer', 4800, 5500, 10, 40, 5.0, 0, 'ok'],
+  ['Washed Sugar 1kg', '4800000200011', 'Rice & dry goods', 'grocer', 7800, 9000, 4, 16, 1.2, 0, 'ok'],
+  ['Iodized Salt 500g', '4800000200028', 'Rice & dry goods', 'grocer', 1500, 2000, 4, 12, 0.5, 0, 'ok'],
+  ['Maya All Purpose Flour 400g', '4800000300018', 'Rice & dry goods', 'grocer', 3500, 4200, 2, 8, 0.2, 0, 'ok'],
+  ['Fresh Eggs Medium 12 pcs', '4800000400015', 'Rice & dry goods', 'grocer', 9000, 10800, 4, 16, 1.4, 14, 'ok'],
+  ['Rexona Deodorant Sachet 3g', '8850006340015', 'Personal care', 'unilever', 1000, 1300, 12, 36, 1.0, 0, 'ok'],
+  ['Whisper Sanitary Napkin 8 pcs', '4902430500014', 'Personal care', 'unilever', 3800, 4500, 4, 12, 0.5, 0, 'ok'],
+  ['Sunsilk Shampoo Sachet 12ml', '8850006350014', 'Personal care', 'unilever', 650, 900, 24, 72, 2.5, 0, 'ok'],
+  ['Baygon Insect Spray 300ml', '4800888500016', 'Household', 'unilever', 19500, 22500, 2, 6, 0.15, 0, 'ok'],
+  ['Sanicare Tissue 2 Ply 4 pcs', '4800888510015', 'Household', 'unilever', 1500, 2000, 6, 24, 0.9, 0, 'ok'],
+  ['Eveready Battery AA 2 pcs', '4800888520014', 'Household', 'unilever', 4000, 5000, 4, 12, 0.3, 0, 'ok'],
+  ['Tender Juicy Hotdog 500g', '4800110400018', 'Frozen & chilled', 'mega', 9500, 11500, 4, 12, 0.8, 30, 'ok'],
+  ['Selecta Ice Cream Cookies and Cream 750ml', '4800110500015', 'Frozen & chilled', 'mega', 14500, 17500, 2, 6, 0.3, 60, 'ok'],
+  ['Tube Ice 2kg', '4800110600012', 'Frozen & chilled', 'grocer', 2500, 3500, 4, 16, 1.5, 0, 'ok'],
+  ['EQ Dry Diaper Medium 4 pcs', '4800888700010', 'Baby care', 'unilever', 3600, 4500, 6, 18, 0.9, 0, 'ok'],
+  ['Uni-Love Baby Wipes 30 pcs', '4800888710019', 'Baby care', 'unilever', 4900, 5900, 2, 8, 0.25, 0, 'ok'],
 ];
 
 function rng(seed) {
@@ -65,7 +110,8 @@ function rng(seed) {
 /** Main and sub-category for a sample product: the suggestion, else its listed main. */
 function pickCategory(name, main) {
   const g = suggestCategory(name);
-  return g ? { category: g.main, subcategory: g.sub } : { category: main, subcategory: '' };
+  const z = parseSize(name);
+  return { ...(g ? { category: g.main, subcategory: g.sub } : { category: main, subcategory: '' }), size: z?.size ?? 0, unit: z?.unit ?? '', packOf: z?.packOf ?? 0 };
 }
 
 /** Builds suppliers, products, purchases, movements and lots. Ids are made by [newId]. */

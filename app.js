@@ -1,14 +1,14 @@
 import { auth, configured, onAuthStateChanged, sendPasswordResetEmail, verifyPasswordResetCode, confirmPasswordReset } from './firebase.js';
 import {
   ctx, friendly, AppError, signIn, logOut, createStore, loadContext, addMember, setMember, renameStore, listen,
-  movementsBetween, saveProduct, setProductActive, saveNamed, stockIn, stockOut, countStock, expireLot, loadSampleStore,
+  movementsBetween, saveProduct, setProductActive, saveNamed, stockIn, stockOut, countStock, expireLot, loadSampleStore, loadSampleTopUp,
   saveCategory, addSuggestedCategories, setProductCategories,
 } from './db.js';
-import { suggestCategory, categoryLabel, TAXONOMY } from './categories.js';
+import { suggestCategory, categoryLabel, TAXONOMY, isAdultOnly } from './categories.js';
 import {
   peso, esc, parseMoney, centsToInput, parseQty, toDate, when, dateOnly, isoDate, addDays, startOfDay, stockState,
   MOVEMENT_LABELS, OUT_REASONS, sold30ByProduct, soldPerDay, planRestock, summarize, toCsv, validateProduct,
-  searchProducts, ROLE_LABELS, canManage,
+  searchProducts, ROLE_LABELS, canManage, SIZE_UNITS, parseSize, sizeOf, formatSize, sizeValue, unitPrice,
 } from './logic.js';
 
 const $ = (id) => document.getElementById(id);
@@ -27,6 +27,22 @@ function categoryOptions(selected, { products = data.products } = {}) {
       ${[...subs].sort().map((sb) => `<option value="${esc(m + '/' + sb)}" ${selected === m + '/' + sb ? 'selected' : ''}>${esc(sb)} (${n(sb)})</option>`).join('')}</optgroup>`;
   }).join('');
 }
+/** Size in two lines for tables: "1.5 L" over "1,500 ml". */
+function sizeCell(p) {
+  const f = formatSize(sizeOf(p));
+  if (!f) return '<span class="muted">—</span>';
+  const [main, alt] = f.split(' (');
+  return `<b class="size">${esc(main)}</b>${alt ? `<span class="sub">${esc(alt.replace(')', ''))}</span>` : ''}`;
+}
+
+/** Small "18+" tag for products only adults may buy (alcohol, tobacco). */
+const adultTag = (p) => (isAdultOnly(p) ? ' <span class="tag18" title="Sell only to buyers 18 years old and above">18+</span>' : '');
+/** "₱6.90 / 100 ml" to compare sizes, or ''. */
+function perUnitText(p) {
+  const u = unitPrice(p.priceCents, sizeOf(p));
+  return u ? `${peso(u.cents)} / ${u.per}` : '';
+}
+
 function inCategory(p, value) {
   if (!value) return true;
   const i = value.indexOf('/');
@@ -291,8 +307,12 @@ async function start(user) {
     $('whoami').textContent = `${ctx.name} · ${ROLE_LABELS[ctx.role] || ctx.role}`;
     stopListening?.();
     resetNotes();
+    const loaded = new Set();
+    organized = false;
     stopListening = listen((key, rows) => {
       data[key] = rows;
+      loaded.add(key);
+      if (loaded.has('products') && loaded.has('categories')) autoOrganize();
       if (key === 'products') rows.sort((a, b) => String(a.name).localeCompare(String(b.name)));
       if (key === 'movements') rows.sort((a, b) => (toDate(b.at) ?? 0) - (toDate(a.at) ?? 0));
       if (key === 'movements') watchMovements(rows);
@@ -305,6 +325,22 @@ async function start(user) {
     authError(e);
   } finally {
     starting = false;
+  }
+}
+
+// Once per sign-in (owner or manager): add the suggested main and sub-categories the store
+// does not have yet, and put products that have no sub-category into the suggested one.
+let organized = false;
+async function autoOrganize() {
+  if (organized || !manager()) return;
+  organized = true;
+  try {
+    const added = await addSuggestedCategories(data.categories);
+    const list = data.products.filter((p) => !p.subcategory).map((p) => ({ p, g: suggestCategory(p.name) })).filter((x) => x.g);
+    if (list.length) await setProductCategories(list.map(({ p, g }) => ({ id: p.id, category: g.main, subcategory: g.sub })));
+    if (added || list.length) toast(`Categories updated: ${list.length} product(s) sorted${added ? `, ${added} categories added` : ''}.`);
+  } catch (e) {
+    console.warn('Could not organize categories', e);
   }
 }
 
@@ -629,7 +665,7 @@ function renderDashboard(v) {
         <li><b>Record deliveries</b><span>Each delivery from a supplier goes in Stock in.</span><a href="#/stock-in">Stock in →</a></li>
         <li><b>Record sales</b><span>Sold, damaged or used items go in Stock out — or scan with the phone.</span><a href="#/stock-out">Stock out →</a></li>
       </ol>
-      ${manager() ? `<div class="demo"><div><b>Preparing a demo?</b><span class="sub">Fill this store with 40 products, 5 suppliers and 35 days of deliveries and sales. Sample records stay in the history and cannot be deleted, so use a demo store.</span></div><button class="btn primary" id="loadSample">Load sample data</button></div>` : ''}
+      ${manager() ? `<div class="demo"><div><b>Preparing a demo?</b><span class="sub">Fill this store with 82 products in every category, 7 suppliers and 35 days of deliveries and sales. Sample records stay in the history and cannot be deleted, so use a demo store.</span></div><button class="btn primary" id="loadSample">Load sample data</button></div>` : ''}
     </section>`}
     <div class="kpis ${firstPaint ? 'anim' : ''}">
       ${kpi('#/products', 'box', 'navy', 'Products', list.length, `${mainCats().length} categories`)}
@@ -682,7 +718,7 @@ function renderDashboard(v) {
   const k = v.querySelectorAll('.kpi');
   ['all', 'low', 'out', 'all'].forEach((f, i) => k[i]?.addEventListener('click', () => { ui.invFilter = f; }));
   $('loadSample')?.addEventListener('click', async (e) => {
-    if (!confirm('Load sample data into this store?\n\n40 products, 5 suppliers and 35 days of deliveries and sales will be added. The history cannot be deleted later, so use a demo store.')) return;
+    if (!confirm('Load sample data into this store?\n\n82 products (every category), 7 suppliers and 35 days of deliveries and sales will be added. The history cannot be deleted later, so use a demo store.')) return;
     const btn = e.currentTarget;
     await busy(btn, async () => {
       const r = await loadSampleStore((n, t) => { btn.textContent = `Saving ${Math.round((n / t) * 100)}%…`; });
@@ -722,8 +758,8 @@ function renderProducts(v) {
   $('pageActions').innerHTML = `<button class="btn" id="exportProducts">Export CSV</button>${'<button class="btn primary" id="addProduct">+ Add product</button>'}`;
   $('addProduct').onclick = () => productForm();
   $('exportProducts').onclick = () => download('tindalens_products.csv', [
-    ['Product', 'Barcode', 'Category', 'Sub-category', 'Supplier', 'Stock', 'Minimum', 'Target', 'Selling price', 'Unit cost', 'Sold 30 days'],
-    ...productRows().map((p) => [p.name, p.barcode, p.category, p.subcategory || '', p.supplierName, p.stock, p.minStock, p.targetStock,
+    ['Product', 'Size', 'Barcode', 'Category', 'Sub-category', 'Supplier', 'Stock', 'Minimum', 'Target', 'Selling price', 'Unit cost', 'Sold 30 days'],
+    ...productRows().map((p) => [p.name, formatSize(sizeOf(p)), p.barcode, p.category, p.subcategory || '', p.supplierName, p.stock, p.minStock, p.targetStock,
       (p.priceCents / 100).toFixed(2), (p.costCents / 100).toFixed(2), sold30()[p.id] || 0]),
   ]);
   const counts = { all: 0, low: 0, out: 0 };
@@ -737,8 +773,9 @@ function renderProducts(v) {
       <label class="small" style="margin:0;display:flex;gap:6px;align-items:center;font-weight:600"><input type="checkbox" id="showArchived" style="width:auto" ${ui.showArchived ? 'checked' : ''}> Archived</label>
     </div>
     <div class="card flush">
-      ${rows.length ? `<table class="table"><thead><tr><th>Product</th><th>Category</th><th class="num">Stock</th><th class="num">Min / target</th><th class="num">Price</th><th class="num">Unit cost</th><th class="num">Sold 30d</th></tr></thead><tbody>
-      ${rows.map((p) => `<tr class="click" data-p="${p.id}"><td><b>${esc(p.name)}</b><span class="sub">${esc(p.barcode || 'no barcode')}${p.supplierName ? ' · ' + esc(p.supplierName) : ''}</span></td>
+      ${rows.length ? `<table class="table"><thead><tr><th>Product</th><th>Size</th><th>Category</th><th class="num">Stock</th><th class="num">Min / target</th><th class="num">Price</th><th class="num">Unit cost</th><th class="num">Sold 30d</th></tr></thead><tbody>
+      ${rows.map((p) => `<tr class="click" data-p="${p.id}"><td><b>${esc(p.name)}</b>${adultTag(p)}<span class="sub">${esc(p.barcode || 'no barcode')}${p.supplierName ? ' · ' + esc(p.supplierName) : ''}</span></td>
+        <td>${sizeCell(p)}</td>
         <td>${p.category ? `${esc(p.category)}${p.subcategory ? `<span class="sub">${esc(p.subcategory)}</span>` : ''}` : '<span class="muted">—</span>'}</td><td class="num"><span class="stock ${stockState(p)}">${p.stock}</span></td>
         <td class="num">${p.minStock} / ${p.targetStock}</td><td class="num">${peso(p.priceCents)}</td><td class="num">${peso(p.costCents)}</td>
         <td class="num">${s30[p.id] || 0}</td></tr>`).join('')}</tbody></table>`
@@ -769,6 +806,12 @@ function productForm(p = null) {
         <label>Sub-category<select id="pSub"></select></label>
       </div>
       <p class="hint hidden" id="pCatHint"></p>
+      <div class="grid3">
+        <label>Size<input id="pSize" inputmode="decimal" placeholder="e.g. 1.5" value="${p?.size > 0 ? p.size : ''}"></label>
+        <label>Unit<select id="pUnit">${SIZE_UNITS.map((u) => `<option ${u === (p?.unit || 'ml') ? 'selected' : ''}>${u}</option>`).join('')}</select></label>
+        <label>Pieces per pack <span class="muted">(optional)</span><input id="pPack" inputmode="numeric" placeholder="e.g. 10" value="${p?.packOf > 1 ? p.packOf : ''}"></label>
+      </div>
+      <p class="hint" id="pSizeHint"></p>
       <div class="grid2">
         <label>Unit cost ₱<span class="star">*</span><input id="pCost" inputmode="decimal" value="${centsToInput(p?.costCents)}" placeholder="0.00"></label>
         <label>Selling price ₱<span class="star">*</span><input id="pPrice" inputmode="decimal" value="${centsToInput(p?.priceCents)}" placeholder="0.00"></label>
@@ -809,6 +852,25 @@ function productForm(p = null) {
     $('pCatHint').textContent = g ? `Suggested from the name: ${g.main} › ${g.sub}. Change it if it is wrong.` : '';
     $('pCatHint').classList.toggle('hidden', !g);
   });
+  // Size: read from the name ("Coke 1.5L" → 1.5 L) until the person types one.
+  let sizeTouched = p?.size > 0;
+  const showSize = () => {
+    const sz = parseFloat($('pSize').value);
+    const f = sz > 0 ? formatSize({ size: sz, unit: $('pUnit').value, packOf: parseInt($('pPack').value, 10) || 0 }) : '';
+    $('pSizeHint').textContent = f ? `Shown as: ${f}` : 'Type the size so staff and customers know exactly how many ml, L, g or kg.';
+  };
+  const sizeFromName = () => {
+    if (sizeTouched) return;
+    const g = parseSize($('pName').value);
+    $('pSize').value = g ? g.size : '';
+    if (g) $('pUnit').value = g.unit;
+    $('pPack').value = g?.packOf > 1 ? g.packOf : '';
+    showSize();
+  };
+  if (!p?.size) { const g = parseSize(p?.name || ''); if (g) { $('pSize').value = g.size; $('pUnit').value = g.unit; $('pPack').value = g.packOf > 1 ? g.packOf : ''; } }
+  ['pSize', 'pUnit', 'pPack'].forEach((k) => $(k).addEventListener('input', () => { sizeTouched = true; showSize(); }));
+  $('pName').addEventListener('input', sizeFromName);
+  showSize();
   // Show a suggested selling price (cost + 20%) as a hint; never type into the field.
   $('pCost').addEventListener('input', () => {
     const c = parseMoney($('pCost').value);
@@ -827,6 +889,8 @@ function productForm(p = null) {
     const item = {
       id: p?.id, name: $('pName').value, barcode: $('pBarcode').value.trim(), category: $('pCategory').value,
       subcategory: $('pCategory').value ? $('pSub').value : '',
+      size: parseFloat($('pSize').value) > 0 ? parseFloat($('pSize').value) : 0,
+      unit: $('pUnit').value, packOf: parseInt($('pPack').value, 10) > 1 ? parseInt($('pPack').value, 10) : 0,
       supplierId: sup?.id || '', supplierName: sup?.name || '',
       costCents: parseMoney($('pCost').value), priceCents: parseMoney($('pPrice').value),
       minStock: parseQty($('pMin').value, { allowZero: true }), targetStock: parseQty($('pTarget').value, { allowZero: true }),
@@ -860,12 +924,14 @@ function productDetail(id) {
   const lots = data.lots.filter((l) => l.productId === id).sort((a, b) => toDate(a.expiresOn) - toDate(b.expiresOn));
   const margin = p.priceCents ? Math.round(((p.priceCents - p.costCents) / p.priceCents) * 100) : 0;
   openModal(`
-    <h2>${esc(p.name)} ${p.active === false ? '<span class="pill">Archived</span>' : ''}</h2>
+    <h2>${esc(p.name)}${adultTag(p)} ${p.active === false ? '<span class="pill">Archived</span>' : ''}</h2>
+    ${isAdultOnly(p) ? '<div class="banner warn small">Sell only to buyers <b>18 years old and above</b>. Ask for an ID when unsure.</div>' : ''}
     <p class="muted">${esc([p.barcode || 'no barcode', categoryLabel(p), p.supplierName].filter(Boolean).join(' · '))}</p>
     <div class="kpis">
+      <div class="kpi"><span class="muted">Size</span><b>${esc(formatSize(sizeOf(p)).split(' (')[0] || '—')}</b>${formatSize(sizeOf(p)).includes('(') ? `<span class="sub">${esc(formatSize(sizeOf(p)).split(' (')[1].replace(')', ''))}</span>` : ''}</div>
       <div class="kpi"><span class="muted">Stock</span><b class="stock ${stockState(p)}">${p.stock}</b></div>
       <div class="kpi"><span class="muted">Min / target</span><b>${p.minStock} / ${p.targetStock}</b></div>
-      <div class="kpi"><span class="muted">Price · margin</span><b>${peso(p.priceCents)}</b><span class="sub">cost ${peso(p.costCents)} · ${margin}%</span></div>
+      <div class="kpi"><span class="muted">Price · margin</span><b>${peso(p.priceCents)}</b><span class="sub">cost ${peso(p.costCents)} · ${margin}%${perUnitText(p) ? `<br>${perUnitText(p)}` : ''}</span></div>
       <div class="kpi"><span class="muted">Sold 30 days</span><b>${sold30()[id] || 0}</b></div>
     </div>
     ${lots.length ? `<h3>Batches with expiry</h3>${lots.map((l) => `<div class="list-item"><span>${dateOnly(l.expiresOn)}</span><b>${l.remaining} left</b></div>`).join('')}` : ''}
@@ -1182,6 +1248,9 @@ async function renderReports(v) {
       ['Damaged & expired (cost)', (last.writeOffCost / 100).toFixed(2)], [],
       ['Product', 'Units sold', 'Sales', 'Profit'],
       ...last.top.map((t) => [t.name, t.units, (t.revenue / 100).toFixed(2), (t.profit / 100).toFixed(2)]),
+      [], ['Category', 'Sub-category', 'Units sold', 'Sales', 'Profit'],
+      ...salesByCategory(last.top).flatMap((c) => [[c.name, '', c.units, (c.revenue / 100).toFixed(2), (c.profit / 100).toFixed(2)],
+        ...c.subs.map((x) => [c.name, x.name, x.units, (x.revenue / 100).toFixed(2), (x.profit / 100).toFixed(2)])]),
     ]);
   };
   async function run() {
@@ -1202,6 +1271,7 @@ async function renderReports(v) {
           <div class="kpi"><span class="muted">Stock in (purchases)</span><b>${peso(r.purchaseCost)}</b><span class="sub">${r.purchaseUnits} units</span></div>
           <div class="kpi ${r.writeOffUnits ? 'warn' : ''}"><span class="muted">Damaged & expired</span><b>${peso(r.writeOffCost)}</b><span class="sub">${r.writeOffUnits} units</span></div>
         </div>
+        ${categorySalesCard(r.top)}
         <div class="cols">
           <div class="card flush"><h2 style="padding:16px 16px 0">Best sellers</h2>${r.top.length ? `<table class="table"><thead><tr><th>Product</th><th class="num">Units</th><th class="num">Sales</th><th class="num">Profit</th></tr></thead><tbody>
             ${r.top.slice(0, 15).map((t) => `<tr><td>${esc(t.name)}</td><td class="num">${t.units}</td><td class="num">${peso(t.revenue)}</td><td class="num">${peso(t.profit)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">No sales in this period.</div>'}</div>
@@ -1212,6 +1282,32 @@ async function renderReports(v) {
     }
   }
   run();
+}
+
+/** Sales of a period per main category and sub-category, biggest first. */
+function salesByCategory(top) {
+  const mains = {};
+  for (const t of top) {
+    const p = productById(t.id);
+    const m = p?.category || 'No category', sb = p?.subcategory || 'No sub-category';
+    const c = (mains[m] ||= { name: m, units: 0, revenue: 0, profit: 0, subs: {} });
+    const x = (c.subs[sb] ||= { name: sb, units: 0, revenue: 0, profit: 0 });
+    for (const o of [c, x]) { o.units += t.units; o.revenue += t.revenue; o.profit += t.profit; }
+  }
+  return Object.values(mains).map((c) => ({ ...c, subs: Object.values(c.subs).sort((a, b) => b.revenue - a.revenue) }))
+    .sort((a, b) => b.revenue - a.revenue);
+}
+
+function categorySalesCard(top) {
+  const cats = salesByCategory(top);
+  if (!cats.length) return '';
+  const total = cats.reduce((n, c) => n + c.revenue, 0) || 1, max = cats[0].revenue || 1;
+  const bar = (o, cls = '') => `<div class="cbar ${cls}"><span style="width:${Math.max(2, (o.revenue / max) * 100)}%"></span></div>`;
+  return `<div class="card csales"><h2>Sales by category</h2><p class="muted small">Tap a category to see its sub-categories.</p>
+    ${cats.map((c, i) => `<details class="crow" ${i === 0 ? 'open' : ''}><summary>
+        <span class="cname">${esc(c.name)}</span>${bar(c)}<span class="num"><b>${peso(c.revenue)}</b><span class="sub">${Math.round((c.revenue / total) * 100)}% · ${c.units} sold</span></span></summary>
+        ${c.subs.map((x) => `<div class="csub"><span class="cname">${esc(x.name)}</span>${bar(x, 'light')}<span class="num">${peso(x.revenue)}<span class="sub">${x.units} sold · profit ${peso(x.profit)}</span></span></div>`).join('')}
+      </details>`).join('')}</div>`;
 }
 
 // ====================================================== suppliers, categories
@@ -1257,9 +1353,11 @@ function renderCategories(v) {
     return suggestedTaxonomyCount((k) => have.has(k.toLowerCase()));
   })();
   const unsorted = prods.filter((p) => !p.subcategory || !p.category);
+  const emptySubs = TAXONOMY.flatMap((t) => t.subs.map(([sb]) => [t.main, sb])).filter(([m, sb]) => !count(m, sb));
   $('pageActions').innerHTML = `<button class="btn" id="cSub">+ Sub-category</button><button class="btn primary" id="cMain">+ Main category</button>`;
   v.innerHTML = `
     ${missing ? `<div class="banner row"><div><b>${missing} suggested categories are not in your store yet.</b><br><span class="muted">Ready-made main and sub-categories for sari-sari stores, 7-Eleven and OSAVE. Nothing you made is changed.</span></div><button class="btn primary" id="cPreset">Add them</button></div>` : ''}
+    ${emptySubs.length && manager() ? `<div class="banner row"><div><b>${emptySubs.length} sub-categor${emptySubs.length === 1 ? 'y has' : 'ies have'} no products yet.</b><br><span class="muted">For a demo, add sample products with 35 days of deliveries and sales so every category has data. Your own products are not changed. Sample records stay in the history.</span></div><button class="btn primary" id="cDemo">Add sample products</button></div>` : ''}
     ${unsorted.length ? `<div class="banner row warn"><div><b>${unsorted.length} product(s) have no sub-category.</b><br><span class="muted">TindaLens can suggest one from each product's name. You check the list before anything is saved.</span></div><button class="btn primary" id="cSort">Sort them</button></div>` : ''}
     <div class="cat-grid">
       ${mains.map((m) => {
@@ -1267,14 +1365,13 @@ function renderCategories(v) {
         const subs = [...new Set([...subCats(m).map((c) => c.name), ...prods.filter((p) => p.category === m).map((p) => p.subcategory).filter(Boolean)])].sort();
         const none = count(m, '');
         return `<div class="card cat-card">
-          <div class="cat-head"><div><b>${esc(m)}</b><span class="muted">${count(m)} product(s)</span></div>
+          <div class="cat-head"><button class="cat-title" data-open="${esc(m)}"><b>${esc(m)}</b><span class="muted">${count(m)} product(s) ›</span></button>
             ${doc ? `<button class="btn small" data-edit="${doc.id}">Edit</button>` : '<span class="pill">not saved</span>'}</div>
           <div class="cat-subs">
-            ${subs.map((sb) => { const d = data.categories.find((c) => (c.parent || '') === m && c.name === sb);
-              return `<button class="cat-chip" ${d ? `data-edit="${d.id}"` : `data-newsub="${esc(m)}" data-name="${esc(sb)}"`}>${esc(sb)} <span>${count(m, sb)}</span></button>`; }).join('')}
+            ${subs.map((sb) => `<button class="cat-chip" data-open="${esc(m + '/' + sb)}" title="See the ${esc(sb)} products">${esc(sb)} <span>${count(m, sb)}</span></button>`).join('')}
             <button class="cat-chip add" data-newsub="${esc(m)}">+ Add</button>
           </div>
-          ${none ? `<p class="muted small">${none} product(s) with no sub-category</p>` : ''}
+          ${none ? `<button class="link small" data-open="${esc(m)}/">${none} product(s) with no sub-category ›</button>` : ''}
         </div>`;
       }).join('') || '<div class="empty">No categories yet. Tap <b>Add them</b> above or <b>+ Main category</b>.</div>'}
     </div>
@@ -1306,8 +1403,69 @@ function renderCategories(v) {
   $('cSub').onclick = () => (mainCats().length ? form({ parent: mainCats()[0].name }) : toast('Add a main category first.', true));
   v.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = (e) => { e.preventDefault(); const c = data.categories.find((x) => x.id === b.dataset.edit); form({ ...c, parent: c.parent || '' }); }));
   v.querySelectorAll('[data-newsub]').forEach((b) => (b.onclick = () => form({ parent: b.dataset.newsub, name: b.dataset.name || '' })));
+  v.querySelectorAll('[data-open]').forEach((b) => (b.onclick = () => {
+    const val = b.dataset.open, i = val.indexOf('/');
+    categoryProducts(i < 0 ? val : val.slice(0, i), i < 0 ? null : val.slice(i + 1), form);
+  }));
   if ($('cPreset')) $('cPreset').onclick = () => busy($('cPreset'), async () => { const n = await addSuggestedCategories(data.categories); toast(`${n} categories added.`); });
   if ($('cSort')) $('cSort').onclick = () => sortProductsDialog(unsorted);
+  if ($('cDemo')) $('cDemo').onclick = (e) => {
+    if (!confirm('Add sample products to the empty categories?\n\nOnly products that this store does not have yet are added, with 35 days of deliveries and sales. Sample records stay in the history and cannot be deleted.')) return;
+    const btn = e.currentTarget;
+    busy(btn, async () => {
+      const r = await loadSampleTopUp({ products: data.products, suppliers: data.suppliers, categories: data.categories },
+        (n, t) => { btn.textContent = `Saving ${Math.round((n / t) * 100)}%…`; });
+      toast(r.products ? `${r.products} sample products added, with ${r.movements} stock records.` : 'Every sample product is already in this store.');
+    });
+  };
+}
+
+/**
+ * The products of a main category (sub = null), of one sub-category, or of a main
+ * with no sub-category (sub = ''), sorted from the smallest size to the biggest.
+ */
+function categoryProducts(main, sub, editForm) {
+  const s30 = sold30();
+  const list = data.products
+    .filter((p) => p.active !== false && p.category === main && (sub == null || (p.subcategory || '') === sub))
+    .sort((a, b) => (a.subcategory || '').localeCompare(b.subcategory || '') || sizeValue(sizeOf(a)) - sizeValue(sizeOf(b)) || a.name.localeCompare(b.name));
+  const title = sub == null ? main : sub === '' ? `${main} — no sub-category` : `${main} › ${sub}`;
+  const doc = sub ? data.categories.find((c) => (c.parent || '') === main && c.name === sub) : sub == null ? data.categories.find((c) => !(c.parent || '') && c.name === main) : null;
+  const units = list.reduce((n, p) => n + p.stock, 0);
+  // The lowest price per 100 ml / 100 g / piece in each sub-category, to point out the best value.
+  const cheapest = {}, peers = {};
+  for (const p of list) {
+    const u = unitPrice(p.priceCents, sizeOf(p));
+    if (!u) continue;
+    const k = `${p.subcategory || ''}|${u.per}`;
+    peers[k] = (peers[k] || 0) + 1;
+    if (cheapest[k] == null || u.cents < cheapest[k]) cheapest[k] = u.cents;
+  }
+  let group = null;
+  const rows = list.map((p) => {
+    const head = sub == null && (p.subcategory || '') !== group ? `<tr class="group"><td colspan="6">${esc((group = p.subcategory || '') || 'No sub-category')}</td></tr>` : '';
+    const u = unitPrice(p.priceCents, sizeOf(p));
+    const best = u && cheapest[`${p.subcategory || ''}|${u.per}`] === u.cents && peers[`${p.subcategory || ''}|${u.per}`] > 1;
+    return `${head}<tr class="click" data-p="${p.id}"><td><b>${esc(p.name)}</b>${adultTag(p)}<span class="sub">${esc(p.barcode || 'no barcode')}</span></td>
+      <td>${sizeCell(p)}</td><td class="num"><span class="stock ${stockState(p)}">${p.stock}</span></td><td class="num">${peso(p.priceCents)}</td>
+      <td class="num">${u ? `${peso(u.cents)}<span class="sub">per ${u.per}</span>${best ? '<span class="best">lowest price</span>' : ''}` : '<span class="muted">—</span>'}</td>
+      <td class="num">${s30[p.id] || 0}</td></tr>`;
+  }).join('');
+  openModal(`<div class="modal-wide">
+    <h2>${esc(title)}</h2>
+    <p class="muted">${list.length} product(s) · ${units} item(s) in stock · smallest size first</p>
+    ${list.some(isAdultOnly) ? '<div class="banner warn small">18+ only: sell these only to buyers 18 years old and above.</div>' : ''}
+    ${list.length ? `<div class="drill"><table class="table"><thead><tr><th>Product</th><th>Size</th><th class="num">Stock</th><th class="num">Price</th><th class="num">Price per size</th><th class="num">Sold 30d</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : '<div class="empty">No products here yet. Add one in <b>Products</b> and choose this category.</div>'}
+    <div class="form-actions">
+      ${manager() && doc ? `<button class="btn" id="kEdit">Edit ${sub ? 'sub-category' : 'category'}</button>` : ''}
+      <button class="btn" id="kClose">Close</button>
+      ${list.length ? '<button class="btn primary" id="kGo">Open in Products</button>' : ''}
+    </div></div>`);
+  $('kClose').onclick = closeModal;
+  if ($('kEdit')) $('kEdit').onclick = () => editForm({ ...doc, parent: doc.parent || '' });
+  if ($('kGo')) $('kGo').onclick = () => { closeModal(); ui.invCategory = sub ? `${main}/${sub}` : main; ui.invFilter = 'all'; go('products'); };
+  document.querySelectorAll('.drill [data-p]').forEach((r) => (r.onclick = () => productDetail(r.dataset.p)));
 }
 
 function suggestedTaxonomyCount(has) {
